@@ -8,6 +8,7 @@ This repository is at the concept stage. The architecture below describes projec
 
 - **Self-contained:** Haven runs as a virtual machine that brings together an individual's applications and data. It is intended for both local and hosted environments.
 - **Web and API access:** User-facing access is provided through web applications and APIs. Haven also accepts standard email traffic directly.
+- **Existing open-source applications:** Haven uses existing open-source applications to provide its capabilities, rather than building those applications from scratch.
 - **Immutable operating system:** The VM's operating system is immutable and separate from application runtime dependencies. Docker manages those dependencies as part of the containerized services.
 - **User-controlled encrypted storage:** User data is stored on virtual disks within the VM, encrypted with the user's keys.
 - **Containerized services:** Applications and supporting services run in Docker containers rather than being installed directly into the operating system.
@@ -16,7 +17,8 @@ This repository is at the concept stage. The architecture below describes projec
 
 Haven is intended to provide a range of personal services, including:
 
-- Email hosting.
+- Email hosting, with an application such as Roundcube for webmail access.
+- Directory browsing, with an application such as Filestash.
 - AI agent harnesses.
 - Document authoring and storage.
 - Generation and storage of the user's security keys and encryption certificates.
@@ -45,6 +47,7 @@ Users / API clients             Email servers
 
 - **Ingress:** NGINX is the reverse proxy for ingress. Haven should also provide firewall functionality. Haven accepts email traffic directly, including SMTP; the exact protocols, proxy configuration, network rules, and service exposure remain to be defined.
 - **Runtime:** Docker runs the services and manages their runtime dependencies. The immutable VM operating system provides the underlying host environment.
+- **Identity and authentication:** Haven envisions using the open-source Authentik project as a single identity provider for access to Haven, including multi-factor authentication using a mobile device. Application integration and authentication flows remain to be designed.
 - **Storage:** Virtual disks hold user data and are encrypted with the user's keys. Disk layout, encryption, key management, backup, and recovery are not yet specified.
 - **Keys and certificates:** Haven should generate and store security keys and encryption certificates. How these are protected and recovered, including the keys needed to unlock storage, remains to be designed.
 
@@ -55,5 +58,6 @@ Users / API clients             Email servers
 - Which email protocols are required, and how will NGINX proxy them?
 - What firewall behavior and network exposure are required, including interactions with Docker networking?
 - How will the immutable operating system and containerized services be updated and rolled back?
-- What are the authentication, authorization, backup, and disaster-recovery requirements?
+- How will applications and APIs integrate with Authentik, and which mobile MFA methods and recovery options will be supported?
+- What are the authorization, backup, and disaster-recovery requirements?
 - Which capabilities should be included in the first usable release?
