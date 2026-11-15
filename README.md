@@ -1,1 +1,58 @@
 # Haven
+
+Haven is a self-contained virtual machine intended to house and run an individual's applications and data. Its applications are accessed through web interfaces and APIs, and its services run in Docker containers.
+
+This repository is at the concept stage. The architecture below describes project goals, not features that are already implemented. Open decisions should be resolved before treating them as implementation requirements.
+
+## Design principles
+
+- **Self-contained:** Haven runs as a virtual machine that brings together an individual's applications and data.
+- **Web and API access:** User-facing access is provided through web applications and APIs.
+- **Immutable operating system:** The VM's operating system is immutable and separate from application runtime dependencies. Docker manages those dependencies as part of the containerized services.
+- **User-controlled encrypted storage:** User data is stored on virtual disks within the VM, encrypted with the user's keys.
+- **Containerized services:** Applications and supporting services run in Docker containers rather than being installed directly into the operating system.
+
+## Intended capabilities
+
+Haven is intended to provide a range of personal services, including:
+
+- Email hosting.
+- AI agent harnesses.
+- Document authoring and storage.
+- Generation and storage of the user's security keys and encryption certificates.
+
+These are goals; the services, interfaces, and deployment details remain to be designed.
+
+## Architecture overview
+
+```text
+User / clients
+    |
+    | Web applications and APIs
+    v
+VM network boundary and firewall
+    |
+    v
+NGINX reverse proxy
+    |
+    v
+Docker containers: applications and supporting services
+    |
+    v
+Encrypted virtual disks: user data
+```
+
+- **Ingress:** NGINX is the reverse proxy for ingress. Haven should also provide firewall functionality. The exact network rules, service exposure, and handling of any non-HTTP protocols remain to be defined.
+- **Runtime:** Docker runs the services and manages their runtime dependencies. The immutable VM operating system provides the underlying host environment.
+- **Storage:** Virtual disks hold user data and are encrypted with the user's keys. Disk layout, encryption, key management, backup, and recovery are not yet specified.
+- **Keys and certificates:** Haven should generate and store security keys and encryption certificates. How these are protected and recovered, including the keys needed to unlock storage, remains to be designed.
+
+## Open design questions
+
+- Where will the VM run, and which virtualization platforms should it support?
+- How will the user unlock encrypted storage at startup and recover it if keys are lost?
+- How should email hosting work alongside the web/API-only access and NGINX ingress requirements, given email's non-HTTP protocols?
+- What firewall behavior and network exposure are required, including interactions with Docker networking?
+- How will the immutable operating system and containerized services be updated and rolled back?
+- What are the authentication, authorization, backup, and disaster-recovery requirements?
+- Which capabilities should be included in the first usable release?
