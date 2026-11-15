@@ -56,6 +56,10 @@ Users / API clients             Email servers
 - **Storage:** Virtual disks hold user data and are encrypted with the user's keys. Disk layout, encryption, key management, backup, and recovery are not yet specified.
 - **Keys and certificates:** Haven should generate and store security keys and encryption certificates. How these are protected and recovered, including the keys needed to unlock storage, remains to be designed.
 
+## Provisioning
+
+See the [Debian provisioning design](docs/provisioning.md) for a proposed host and guest setup sequence, candidate components, and unresolved decisions.
+
 ## Open design questions
 
 - Which virtualization platforms and Haven-centric hosting environments should be supported, and how should provider-specific provisioning work?
