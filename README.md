@@ -27,6 +27,11 @@ These are goals; the services, interfaces, and deployment details remain to be d
 
 ## Architecture overview
 
+Haven has two architectural tiers:
+
+1. **VM provisioning:** The virtual machine is provisioned in a provider-specific manner. Deployment is intended primarily for self-hosted or Haven-centric hosting environments, rather than AWS or Azure. A vanilla Debian or Proxmox environment is a likely host, but specific platforms and provisioning mechanisms have not yet been selected.
+2. **The user's Haven:** Inside the VM, each user's Haven is a controlled environment set up from scratch when it is created. Its operating system, containerized services, and encrypted storage form the internal environment described below, separate from provider-specific provisioning.
+
 ```text
 Users / API clients             Email servers
         |                            |
@@ -53,7 +58,7 @@ Users / API clients             Email servers
 
 ## Open design questions
 
-- Which virtualization platforms and hosted environments should be supported?
+- Which virtualization platforms and Haven-centric hosting environments should be supported, and how should provider-specific provisioning work?
 - How will the user unlock encrypted storage at startup and recover it if keys are lost?
 - Which email protocols are required, and how will NGINX proxy them?
 - What firewall behavior and network exposure are required, including interactions with Docker networking?
