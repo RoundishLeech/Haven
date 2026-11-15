@@ -52,7 +52,7 @@ Users / API clients             Email servers
 
 - **Ingress:** NGINX is the reverse proxy for ingress. Haven should also provide firewall functionality. Haven accepts email traffic directly, including SMTP; the exact protocols, proxy configuration, network rules, and service exposure remain to be defined.
 - **Runtime:** Docker runs the services and manages their runtime dependencies. The immutable VM operating system provides the underlying host environment.
-- **Identity and authentication:** Haven envisions using the open-source Authentik project as a single identity provider for access to Haven, including multi-factor authentication using a mobile device. Application integration and authentication flows remain to be designed.
+- **Identity and authentication:** Haven envisions using the open-source Authentik project as a single identity provider for access to Haven. The intended approach is common authentication at the reverse proxy: unauthenticated web clients are redirected to Authentik's SSO page, then returned to the requested application after authentication. This aims to reduce application-specific authentication configuration; integration details and API authentication remain to be designed. MFA methods are to be confirmed, with TOTP likely initially and WebAuthn later. Recovery options remain to be defined.
 - **Storage:** Virtual disks hold user data and are encrypted with the user's keys. Disk layout, encryption, key management, backup, and recovery are not yet specified.
 - **Keys and certificates:** Haven should generate and store security keys and encryption certificates. How these are protected and recovered, including the keys needed to unlock storage, remains to be designed.
 
@@ -63,6 +63,7 @@ Users / API clients             Email servers
 - Which email protocols are required, and how will NGINX proxy them?
 - What firewall behavior and network exposure are required, including interactions with Docker networking?
 - How will the immutable operating system and containerized services be updated and rolled back?
-- How will applications and APIs integrate with Authentik, and which mobile MFA methods and recovery options will be supported?
+- How will APIs authenticate, and how will applications integrate with proxy authentication where additional configuration is needed?
+- Which MFA methods and recovery options will be supported?
 - What are the authorization, backup, and disaster-recovery requirements?
 - Which capabilities should be included in the first usable release?
