@@ -2,6 +2,8 @@
 
 This document is an initial design, not an installation guide. It describes one possible provider-specific provisioning path on a vanilla Debian host with administrative scripting access. Nothing here is implemented or a final platform choice. In particular, a standard Debian installation is not an immutable Haven guest image.
 
+For the shared infrastructure needed before provisioning multiple users' VMs, see the [hosting provider environment](hosting-provider.md).
+
 ## Boundaries and prerequisites
 
 The **host provisioning tier** creates and connects the VM and its virtual disks. The **user's Haven** is the guest environment, initialized for the user and responsible for its services and encrypted data. Proxmox or a Haven-centric provider could implement the provisioning tier differently without changing the intended guest architecture.

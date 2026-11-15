@@ -60,6 +60,8 @@ Users / API clients             Email servers
 
 See the [Debian provisioning design](docs/provisioning.md) for a proposed host and guest setup sequence, candidate components, and unresolved decisions.
 
+The [hosting provider environment](docs/hosting-provider.md) describes infrastructure prerequisites for operating multiple isolated Havens. A separate self-hosting environment document is planned.
+
 ## Open design questions
 
 - Which virtualization platforms and Haven-centric hosting environments should be supported, and how should provider-specific provisioning work?
