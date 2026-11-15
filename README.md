@@ -7,7 +7,7 @@ This repository is at the concept stage. The architecture below describes projec
 ## Design principles
 
 - **Self-contained:** Haven runs as a virtual machine that brings together an individual's applications and data.
-- **Web and API access:** User-facing access is provided through web applications and APIs.
+- **Web and API access:** User-facing access is provided through web applications and APIs. Haven also accepts standard email traffic directly.
 - **Immutable operating system:** The VM's operating system is immutable and separate from application runtime dependencies. Docker manages those dependencies as part of the containerized services.
 - **User-controlled encrypted storage:** User data is stored on virtual disks within the VM, encrypted with the user's keys.
 - **Containerized services:** Applications and supporting services run in Docker containers rather than being installed directly into the operating system.
@@ -26,23 +26,24 @@ These are goals; the services, interfaces, and deployment details remain to be d
 ## Architecture overview
 
 ```text
-User / clients
-    |
-    | Web applications and APIs
-    v
-VM network boundary and firewall
-    |
-    v
-NGINX reverse proxy
-    |
-    v
-Docker containers: applications and supporting services
-    |
-    v
-Encrypted virtual disks: user data
+Users / API clients             Email servers
+        |                            |
+        | Web applications and APIs  | Standard email traffic
+        +-------------+--------------+
+                      v
+           VM network boundary and firewall
+                      |
+                      v
+              NGINX reverse proxy
+                      |
+                      v
+     Docker containers: applications and supporting services
+                      |
+                      v
+            Encrypted virtual disks: user data
 ```
 
-- **Ingress:** NGINX is the reverse proxy for ingress. Haven should also provide firewall functionality. The exact network rules, service exposure, and handling of any non-HTTP protocols remain to be defined.
+- **Ingress:** NGINX is the reverse proxy for ingress. Haven should also provide firewall functionality. Haven accepts email traffic directly, including SMTP; the exact protocols, proxy configuration, network rules, and service exposure remain to be defined.
 - **Runtime:** Docker runs the services and manages their runtime dependencies. The immutable VM operating system provides the underlying host environment.
 - **Storage:** Virtual disks hold user data and are encrypted with the user's keys. Disk layout, encryption, key management, backup, and recovery are not yet specified.
 - **Keys and certificates:** Haven should generate and store security keys and encryption certificates. How these are protected and recovered, including the keys needed to unlock storage, remains to be designed.
@@ -51,7 +52,7 @@ Encrypted virtual disks: user data
 
 - Where will the VM run, and which virtualization platforms should it support?
 - How will the user unlock encrypted storage at startup and recover it if keys are lost?
-- How should email hosting work alongside the web/API-only access and NGINX ingress requirements, given email's non-HTTP protocols?
+- Which email protocols are required, and how will NGINX proxy them?
 - What firewall behavior and network exposure are required, including interactions with Docker networking?
 - How will the immutable operating system and containerized services be updated and rolled back?
 - What are the authentication, authorization, backup, and disaster-recovery requirements?
