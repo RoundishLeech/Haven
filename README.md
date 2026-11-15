@@ -6,7 +6,7 @@ This repository is at the concept stage. The architecture below describes projec
 
 ## Design principles
 
-- **Self-contained:** Haven runs as a virtual machine that brings together an individual's applications and data.
+- **Self-contained:** Haven runs as a virtual machine that brings together an individual's applications and data. It is intended for both local and hosted environments.
 - **Web and API access:** User-facing access is provided through web applications and APIs. Haven also accepts standard email traffic directly.
 - **Immutable operating system:** The VM's operating system is immutable and separate from application runtime dependencies. Docker manages those dependencies as part of the containerized services.
 - **User-controlled encrypted storage:** User data is stored on virtual disks within the VM, encrypted with the user's keys.
@@ -50,7 +50,7 @@ Users / API clients             Email servers
 
 ## Open design questions
 
-- Where will the VM run, and which virtualization platforms should it support?
+- Which virtualization platforms and hosted environments should be supported?
 - How will the user unlock encrypted storage at startup and recover it if keys are lost?
 - Which email protocols are required, and how will NGINX proxy them?
 - What firewall behavior and network exposure are required, including interactions with Docker networking?
