@@ -69,6 +69,45 @@ class RequestTests(unittest.TestCase):
                     haven.validate_request(request)
 
 
+class TokenTests(unittest.TestCase):
+    def test_reads_env_file_and_does_not_prompt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env"
+            path.write_text("# local token\n\nVOYAGER_API_TOKEN=token|value==\n", encoding="utf-8-sig")
+            with patch.object(haven.getpass, "getpass") as prompt:
+                self.assertEqual(haven.read_token(path), "token|value==")
+                prompt.assert_not_called()
+
+    def test_missing_or_invalid_env_file_fails_without_exposing_token(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".env"
+            with self.assertRaises(haven.ControllerError):
+                haven.read_token(path)
+            for content in (
+                "", "VOYAGER_API_TOKEN=\n", "VOYAGER_API_TOKEN=secret \n",
+                "VOYAGER_API_TOKEN='secret'\n", "VOYAGER_API_TOKEN=secret\nVOYAGER_API_TOKEN=second\n",
+                "OTHER=secret\n", "VOYAGER_API_TOKEN=secret\nOTHER=value\n",
+            ):
+                with self.subTest(content=content):
+                    path.write_text(content, encoding="utf-8")
+                    with self.assertRaises(haven.ControllerError) as raised:
+                        haven.read_token(path)
+                    self.assertNotIn("secret", str(raised.exception))
+
+    def test_prompt_is_default(self):
+        with patch.object(haven.getpass, "getpass", return_value="token") as prompt:
+            self.assertEqual(haven.read_token(), "token")
+            prompt.assert_called_once()
+
+    def test_env_file_passed_to_preflight(self):
+        path = str(Path(__file__).parent / "example-request.json")
+        with patch.object(haven, "read_token", return_value="token") as read_token, \
+                patch.object(haven, "preflight") as preflight:
+            self.assertEqual(haven.main(["preflight", path, "--env-file", "local.env"]), 0)
+            read_token.assert_called_once_with(Path("local.env"))
+            self.assertEqual(preflight.call_args.args[1].token, "token")
+
+
 class PreflightTests(unittest.TestCase):
     def test_valid_catalog_with_disabled_maximum(self):
         haven.preflight(REQUEST, FakeClient())

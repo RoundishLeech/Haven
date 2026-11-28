@@ -298,15 +298,30 @@ def reconcile(request, client, inventory):
             "message": "IDs recorded; disk size, guest mapping and readiness are not verified."}
 
 
-def read_token():
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", getpass.GetPassWarning)
+def read_token(env_file=None):
+    if env_file is not None:
+        token = None
         try:
-            token = getpass.getpass("Voyager API token: ")
-        except getpass.GetPassWarning:
-            raise ControllerError("a terminal with hidden input is required") from None
-    if not token or any(char in token for char in "\r\n"):
-        raise ControllerError("a valid Voyager API token is required")
+            with env_file.open(encoding="utf-8-sig") as file:
+                for line in file:
+                    line = line.rstrip("\r\n")
+                    if not line.strip() or line.lstrip().startswith("#"):
+                        continue
+                    key, separator, value = line.partition("=")
+                    if key != "VOYAGER_API_TOKEN" or not separator or token is not None:
+                        raise ControllerError("env file must contain one VOYAGER_API_TOKEN entry")
+                    token = value
+        except (OSError, UnicodeError):
+            raise ControllerError("could not read env file as UTF-8") from None
+    else:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", getpass.GetPassWarning)
+            try:
+                token = getpass.getpass("Voyager API token: ")
+            except getpass.GetPassWarning:
+                raise ControllerError("a terminal with hidden input is required") from None
+    if (not token or any(not 33 <= ord(char) <= 126 or char in "'\"" for char in token)):
+        raise ControllerError("a non-empty, unquoted Voyager API token without whitespace is required")
     return token
 
 
@@ -316,6 +331,7 @@ def main(argv=None):
     parser.add_argument("request", type=Path, help="path to a non-secret JSON request")
     parser.add_argument("--inventory", type=Path, help="canonical operator inventory database")
     parser.add_argument("--authorize-create", action="store_true", help="authorize one billable create")
+    parser.add_argument("--env-file", type=Path, help="read Voyager API token from a local env file")
     args = parser.parse_args(argv)
     try:
         with args.request.open(encoding="utf-8") as file:
@@ -326,8 +342,10 @@ def main(argv=None):
             raise ControllerError("--authorize-create is only valid for create")
         if args.command == "create" and not args.authorize_create:
             raise ControllerError("create requires --authorize-create")
+        if args.env_file is not None and args.command not in ("preflight", "create", "reconcile"):
+            raise ControllerError("--env-file is only valid for preflight, create or reconcile")
         if args.command == "preflight":
-            preflight(request, VoyagerClient(read_token()))
+            preflight(request, VoyagerClient(read_token(args.env_file)))
             print("Catalog preflight passed. No resources were created.")
             print("SSH keys, quotas, pricing, connectivity and provisioning are not verified.")
         elif args.command == "validate":
@@ -338,10 +356,10 @@ def main(argv=None):
                 if args.command == "status":
                     result = inventory.get(request)
                 elif args.command == "create":
-                    result = {"server_id": create(request, VoyagerClient(read_token()), inventory),
+                    result = {"server_id": create(request, VoyagerClient(read_token(args.env_file)), inventory),
                               "message": "Create accepted; run reconcile. Guest setup is not implemented."}
                 else:
-                    result = reconcile(request, VoyagerClient(read_token()), inventory)
+                    result = reconcile(request, VoyagerClient(read_token(args.env_file)), inventory)
                 print(json.dumps(result, indent=2))
             finally:
                 inventory.close()

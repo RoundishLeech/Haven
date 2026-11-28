@@ -11,6 +11,14 @@ python3 controller/haven.py preflight request.json
 
 Preflight prompts for a Voyager bearer token without echoing it and sends GET requests to the fixed Voyager HTTPS origin. It checks project access, plan, visible location, Debian 13 image compatibility and additional-disk offers, including a reported disk-count limit and any enabled offer size limit. Catalog availability does not guarantee provisioning. An HTTP 403 is an authorization failure, not an empty catalog.
 
+To avoid repeated prompts, copy `.env.template` to `.env` and add the token as an unquoted value on the `VOYAGER_API_TOKEN=` line. The file is read only when explicitly supplied:
+
+```sh
+python3 controller/haven.py preflight request.json --env-file .env
+```
+
+The same option works for `create` and `reconcile`; without it, the hidden prompt remains the default. The file supports blank lines, comments starting with `#`, and exactly one `VOYAGER_API_TOKEN` entry. It does not expand variables or support quoted values. Missing or invalid files cause an error rather than falling back to a prompt. `.env` files are ignored by Git, but that does not protect an already tracked file, backups, or other copies. Store the file with access restricted to the operator, outside the repository if preferred; never commit or share it. The token is stored in plaintext, so use the prompt if that is unsuitable.
+
 ## Creation and inventory
 
 Use only a trusted, access-restricted operator machine and directory. The inventory stores the non-secret request and provider resource IDs, not the token. Treat the inventory and request as sensitive operational data. The pilot disks are unencrypted: use test data only.
