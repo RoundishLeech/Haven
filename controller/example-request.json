@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "provider": "voyager",
+  "hostname": "haven1.example.com",
+  "project_id": 1,
+  "plan_id": 39,
+  "location_id": 1,
+  "os_image_version_id": 59,
+  "ssh_key_ids": [1],
+  "disks": {
+    "bootstrap": {"size_gib": 50, "offer_id": 1},
+    "sacred": {"size_gib": 20, "offer_id": 1}
+  }
+}
