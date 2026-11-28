@@ -69,7 +69,7 @@ sequenceDiagram
     OS->>Proxy: Start bootstrap ingress
     OS->>IdP: Start identity services and required state
     OS->>Unlock: Start unlock service
-    Note over Disk,Apps: User data remains locked; applications are not started
+    Note over Disk,Apps: User data remains locked and applications are not started
     User->>Proxy: Connect over HTTPS
     Proxy->>IdP: Authenticate user
     IdP-->>User: Authentication succeeds
