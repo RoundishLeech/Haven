@@ -32,28 +32,12 @@ Haven has two architectural tiers:
 1. **VM provisioning:** The virtual machine is provisioned in a provider-specific manner. Deployment is intended primarily for self-hosted or Haven-centric hosting environments, rather than AWS or Azure. A vanilla Debian or Proxmox environment is a likely host, but specific platforms and provisioning mechanisms have not yet been selected.
 2. **The user's Haven:** Inside the VM, each user's Haven is a controlled environment set up from scratch when it is created. Its operating system, containerized services, and encrypted storage form the internal environment described below, separate from provider-specific provisioning.
 
-```text
-Users / API clients             Email servers
-        |                            |
-        | Web applications and APIs  | Standard email traffic
-        +-------------+--------------+
-                      v
-           VM network boundary and firewall
-                      |
-                      v
-              NGINX reverse proxy
-                      |
-                      v
-     Docker containers: applications and supporting services
-                      |
-                      v
-            Encrypted virtual disks: user data
-```
+The proposed guest uses an immutable OS image, an unencrypted bootstrap disk for ingress and authentication, and separate encrypted user data disks. Bootstrap services are intended to run while user data remains locked. See the [architecture and unlock diagrams](docs/architecture.md) for the trust boundaries and startup sequence.
 
 - **Ingress:** NGINX is the reverse proxy for ingress. Haven should also provide firewall functionality. Haven accepts email traffic directly, including SMTP; the exact protocols, proxy configuration, network rules, and service exposure remain to be defined.
 - **Runtime:** Docker runs the services and manages their runtime dependencies. The immutable VM operating system provides the underlying host environment.
 - **Identity and authentication:** Haven envisions using the open-source Authentik project as a single identity provider for access to Haven. The intended approach is common authentication at the reverse proxy: unauthenticated web clients are redirected to Authentik's SSO page, then returned to the requested application after authentication. This aims to reduce application-specific authentication configuration; integration details and API authentication remain to be designed. MFA methods are to be confirmed, with TOTP likely initially and WebAuthn later. Recovery options remain to be defined.
-- **Storage:** Virtual disks hold user data and are encrypted with the user's keys. Disk layout, encryption, key management, backup, and recovery are not yet specified.
+- **Storage:** Separate user data disks are encrypted with the user's keys. The unencrypted bootstrap disk contains sensitive operational state and requires protection. Encryption implementation, key management, backup, and recovery are not yet specified.
 - **Keys and certificates:** Haven should generate and store security keys and encryption certificates. How these are protected and recovered, including the keys needed to unlock storage, remains to be designed.
 
 ## Provisioning
@@ -65,7 +49,7 @@ The [hosting provider environment](docs/hosting-provider.md) describes infrastru
 ## Open design questions
 
 - Which virtualization platforms and Haven-centric hosting environments should be supported, and how should provider-specific provisioning work?
-- How will the user unlock encrypted storage at startup and recover it if keys are lost?
+- How will the user securely supply an unlock secret at startup and recover encrypted storage if keys are lost?
 - Which email protocols are required, and how will NGINX proxy them?
 - What firewall behavior and network exposure are required, including interactions with Docker networking?
 - How will the immutable operating system and containerized services be updated and rolled back?

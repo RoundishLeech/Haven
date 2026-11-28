@@ -2,7 +2,7 @@
 
 This document outlines the infrastructure a Haven-centric hosting provider needs before provisioning users' Havens. It is a proposed design, not an implemented deployment or a final product selection. Self-hosting will be covered separately.
 
-The provider operates the VM provisioning tier described in the [README](../README.md). Each user's Haven remains a separate, controlled VM containing its own containerized applications, NGINX ingress, Authentik identity provider and encrypted data disks. See the [Debian provisioning design](provisioning.md) for a candidate per-VM setup sequence.
+The provider operates the VM provisioning tier described in the [README](../README.md). Each user's Haven remains a separate, controlled VM containing its own containerized applications, NGINX ingress, Authentik identity provider and encrypted data disks. See the [architecture](architecture.md) for the proposed pre-unlock bootstrap layer and the [Debian provisioning design](provisioning.md) for a candidate per-VM setup sequence.
 
 ## Responsibility and trust boundaries
 
@@ -29,7 +29,7 @@ One host can support an initial pilot with multiple Havens, but its failure affe
 
 ### Storage
 
-Provide a storage backend that can allocate separate boot and data disks for every Haven, track ownership and enforce capacity limits. Local storage, replicated storage or shared storage are choices to evaluate against the availability target; a distributed storage cluster is not an automatic prerequisite.
+Provide a storage backend that can allocate separate OS, bootstrap and user data disks for every Haven, track ownership and enforce capacity limits. The bootstrap disk is unencrypted but contains sensitive operational state and requires protection. Local storage, replicated storage or shared storage are choices to evaluate against the availability target; a distributed storage cluster is not an automatic prerequisite.
 
 Keep the immutable guest image lifecycle separate from persistent user disks. The guest initializes and encrypts user data disks using the user's key material; provider-side disk encryption can supplement, but must not replace, guest-side encryption.
 
@@ -66,7 +66,7 @@ Provide an ACME-compatible issuance and renewal path for each Haven's app, API a
 
 The hosting environment must support either HTTP-01 routing to the guest's unauthenticated challenge path or a narrowly scoped DNS-01 integration. A provider-operated DNS challenge service is an option that avoids distributing broad DNS API credentials. Plan certificate authority rate limits across provider-owned domains, retry/backoff behavior, staging tests and expiry alerts.
 
-Certificates and ACME account state need protected persistence. A locked Haven may be unable to renew certificates; define how it obtains valid HTTPS for the unlock process without creating a circular dependency on encrypted storage or Authentik. This bootstrap design is unresolved and is a prerequisite for production readiness.
+Certificates and ACME account state need protected persistence. The proposed unencrypted bootstrap layer makes ingress and identity available while user data is locked, but certificate issuance, renewal and credential protection in that state still need to be designed and demonstrated before production.
 
 ### Email-capable connectivity
 
