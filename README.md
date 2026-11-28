@@ -4,6 +4,12 @@ Haven is a self-contained virtual machine intended to house and run an individua
 
 This repository is at the concept stage. The architecture below describes project goals, not features that are already implemented. Outstanding work and decisions are tracked in [GitHub Issues](https://github.com/RoundishLeech/Haven/issues).
 
+## Initial pilot
+
+The first planned vertical slice is an operator-provisioned pilot VM on Voyager Hosting in New Zealand, using Debian 13. It will provision a hostname such as `haven1.hvn.nz` in Azure DNS and use Let's Encrypt certificates. NGINX, Authentik and a basic file browser will run in containers with private Docker networking. Hosting-provider integrations are to be kept separate; only Voyager is in the pilot scope.
+
+The pilot will use separate bootstrap and user disks **without encryption**. It is not for end users or sensitive data. This is a planned pilot, not an implemented service; the immutable guest OS and user-controlled encrypted storage remain project goals.
+
 ## Design principles
 
 - **Self-contained:** Haven runs as a virtual machine that brings together an individual's applications and data. It is intended for both local and hosted environments.
