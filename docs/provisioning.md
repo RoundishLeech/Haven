@@ -10,7 +10,7 @@ On 2026-11-28, operator-run authenticated requests listed an Auckland location, 
 
 The operator selected a prototype configuration with a 50 GB bootstrap disk and a 20 GB user-data disk, and reported prices of $36.96/month for the server and $13.30/month for the two disks, before 15% tax. These are point-in-time quotes, not guarantees of billing or proof that stopping the VM stops charges. All pilot disks are unencrypted and must contain only test data.
 
-The operator's unauthenticated `/auth` request returned 401, and authenticated project and catalog requests succeeded from their browser. The general `/plans` endpoint returned 403; the project-specific plans endpoint succeeded. The controller environment could not resolve the API hostname, so these results were not independently reproduced there. Catalog entries do not establish successful provisioning, disk persistence or device mapping. The [controller preflight](../controller/README.md) is read-only.
+The operator's unauthenticated `/auth` request returned 401, and authenticated project and catalog requests succeeded from their browser. The general `/plans` endpoint returned 403; the project-specific plans endpoint succeeded. The controller environment could not resolve the API hostname, so these results were not independently reproduced there. Catalog entries do not establish successful provisioning, disk persistence or device mapping. The [pilot controller](../controller/README.md) includes a read-only preflight and an experimental, unverified create operation.
 
 ## Boundaries and prerequisites
 

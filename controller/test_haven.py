@@ -1,11 +1,14 @@
 import copy
+import io
 import json
+import tempfile
 import unittest
 import urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
 import haven
+from inventory import Inventory, InventoryError
 
 
 REQUEST = json.loads((Path(__file__).parent / "example-request.json").read_text())
@@ -110,6 +113,147 @@ class PreflightTests(unittest.TestCase):
     def test_redirect_is_not_followed(self):
         self.assertIsNone(haven.NoRedirect().redirect_request(None, None, 302, "", {}, "https://example.com"))
 
+    def test_create_request_contains_only_expected_non_secret_fields(self):
+        client = haven.VoyagerClient("test-token")
+        response = io.BytesIO(b'{"data":{"id":42}}')
+        response.status = 201
+        with patch.object(client.opener, "open", return_value=response) as send:
+            self.assertEqual(client.create_server(REQUEST), 42)
+        http_request = send.call_args.args[0]
+        self.assertEqual(http_request.get_method(), "POST")
+        self.assertEqual(json.loads(http_request.data), {
+            "name": REQUEST["hostname"], "plan_id": 39, "location_id": 1,
+            "os_image_version_id": 59, "ssh_keys": [1],
+            "additional_disks": [
+                {"name": "bootstrap", "size": 50, "offer_id": 1},
+                {"name": "sacred", "size": 20, "offer_id": 1},
+            ],
+        })
+
+    def test_create_requires_authorization_before_prompt(self):
+        path = str(Path(__file__).parent / "example-request.json")
+        with patch.object(haven, "read_token") as read_token:
+            self.assertEqual(haven.main(["create", path, "--inventory", "unused.sqlite"]), 1)
+            read_token.assert_not_called()
+
+
+class CreationClient(FakeClient):
+    def __init__(self):
+        super().__init__()
+        self.catalog["/projects/1/ssh_keys"] = [{"id": 1}]
+        self.catalog["/projects/1/servers"] = []
+        self.calls = 0
+        self.disks = [
+            {"id": 101, "name": "bootstrap", "is_primary": False},
+            {"id": 102, "name": "sacred", "is_primary": False},
+        ]
+
+    def create_server(self, request):
+        self.calls += 1
+        return 42
+
+    def get_disks(self, server_id):
+        return self.disks
+
+
+class InventoryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "inventory.sqlite"
+        self.inventory = Inventory(self.path, create=True)
+        self.addCleanup(self.inventory.close)
+        self.client = CreationClient()
+
+    def test_create_record_and_resume_reconcile(self):
+        self.assertEqual(haven.create(REQUEST, self.client, self.inventory), 42)
+        self.client.catalog["/projects/1/servers"] = [
+            {"id": 42, "name": REQUEST["hostname"], "status": "running", "is_processing": False}
+        ]
+        other_session = Inventory(self.path)
+        self.addCleanup(other_session.close)
+        result = haven.reconcile(REQUEST, self.client, other_session)
+        self.assertEqual(result["disk_ids"], {"bootstrap": 101, "sacred": 102})
+        self.assertEqual(self.inventory.get(REQUEST)["disk_ids"], result["disk_ids"])
+        haven.reconcile(REQUEST, self.client, other_session)
+        with self.assertRaises((haven.ControllerError, InventoryError)):
+            haven.create(REQUEST, self.client, self.inventory)
+        self.assertEqual(self.client.calls, 1)
+
+    def test_ambiguous_create_never_retries(self):
+        def timeout(request):
+            self.client.calls += 1
+            raise haven.ControllerError("timeout")
+        self.client.create_server = timeout
+        with self.assertRaisesRegex(haven.ControllerError, "uncertain"):
+            haven.create(REQUEST, self.client, self.inventory)
+        self.assertEqual(self.inventory.get(REQUEST)["phase"], "create_pending")
+        self.assertIn("uncertain", haven.reconcile(REQUEST, self.client, self.inventory)["message"])
+        with self.assertRaises(InventoryError):
+            haven.create(REQUEST, self.client, self.inventory)
+        self.assertEqual(self.client.calls, 1)
+
+    def test_crash_after_reservation_fails_closed(self):
+        self.inventory.reserve(REQUEST)
+        with self.assertRaises(InventoryError):
+            haven.create(REQUEST, self.client, self.inventory)
+        self.assertEqual(self.client.calls, 0)
+
+    def test_existing_server_blocks_creation(self):
+        self.client.catalog["/projects/1/servers"] = [{"id": 99, "name": REQUEST["hostname"]}]
+        with self.assertRaisesRegex(haven.ControllerError, "already exists"):
+            haven.create(REQUEST, self.client, self.inventory)
+        self.assertEqual(self.client.calls, 0)
+
+    def test_changed_request_rejected(self):
+        self.inventory.reserve(REQUEST)
+        changed = copy.deepcopy(REQUEST)
+        changed["plan_id"] = 30
+        with self.assertRaisesRegex(InventoryError, "differs"):
+            self.inventory.get(changed)
+
+    def test_missing_ssh_key_blocks_creation(self):
+        self.client.catalog["/projects/1/ssh_keys"] = []
+        with self.assertRaises(haven.ControllerError):
+            haven.create(REQUEST, self.client, self.inventory)
+        self.assertEqual(self.client.calls, 0)
+
+    def test_ambiguous_or_changed_disks_are_not_recorded(self):
+        haven.create(REQUEST, self.client, self.inventory)
+        self.client.catalog["/projects/1/servers"] = [{"id": 42, "name": REQUEST["hostname"]}]
+        self.client.disks.append({"id": 103, "name": "bootstrap", "is_primary": False})
+        with self.assertRaisesRegex(haven.ControllerError, "uniquely"):
+            haven.reconcile(REQUEST, self.client, self.inventory)
+        self.assertIsNone(self.inventory.get(REQUEST)["disk_ids"])
+        self.client.disks.pop()
+        haven.reconcile(REQUEST, self.client, self.inventory)
+        self.client.disks[0]["id"] = 104
+        with self.assertRaisesRegex(haven.ControllerError, "changed"):
+            haven.reconcile(REQUEST, self.client, self.inventory)
+
+    def test_unique_reservation_across_connections(self):
+        other_session = Inventory(self.path)
+        self.addCleanup(other_session.close)
+        self.inventory.reserve(REQUEST)
+        with self.assertRaises(InventoryError):
+            other_session.reserve(REQUEST)
+        self.assertEqual(other_session.get(REQUEST)["phase"], "create_pending")
+
+    def test_record_failure_keeps_pending_intent(self):
+        with patch.object(self.inventory, "record_server", side_effect=InventoryError("disk error")):
+            with self.assertRaisesRegex(haven.ControllerError, "uncertain"):
+                haven.create(REQUEST, self.client, self.inventory)
+        self.assertEqual(self.inventory.get(REQUEST)["phase"], "create_pending")
+        with self.assertRaises(InventoryError):
+            haven.create(REQUEST, self.client, self.inventory)
+        self.assertEqual(self.client.calls, 1)
+
+    def test_conflicting_disk_update_is_rejected(self):
+        self.inventory.reserve(REQUEST)
+        self.inventory.record_server(REQUEST, 42)
+        self.inventory.record_disks(REQUEST, {"bootstrap": 101, "sacred": 102})
+        with self.assertRaises(InventoryError):
+            self.inventory.record_disks(REQUEST, {"bootstrap": 103, "sacred": 102})
 
 if __name__ == "__main__":
     unittest.main()

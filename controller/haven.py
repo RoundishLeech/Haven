@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""Read-only preflight for an operator-controlled Haven pilot."""
+"""Operator-controlled Haven pilot provisioning."""
 
 import argparse
 import getpass
 import json
 import re
+import sqlite3
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
 import warnings
 from pathlib import Path
+
+from inventory import Inventory, InventoryError
 
 
 class ControllerError(Exception):
@@ -85,6 +88,65 @@ class VoyagerClient:
             raise ControllerError(f"Voyager {path}: connection failed") from None
         except (ValueError, UnicodeError):
             raise ControllerError(f"Voyager {path}: invalid JSON response") from None
+
+    def create_server(self, request):
+        path = f'/projects/{request["project_id"]}/servers'
+        payload = {
+            "name": request["hostname"],
+            "plan_id": request["plan_id"],
+            "location_id": request["location_id"],
+            "os_image_version_id": request["os_image_version_id"],
+            "ssh_keys": request["ssh_key_ids"],
+            "additional_disks": [
+                {"name": name, "size": disk["size_gib"], "offer_id": disk["offer_id"]}
+                for name, disk in request["disks"].items()
+            ],
+        }
+        http_request = urllib.request.Request(
+            "https://cloudserver.nz/api/v1" + path,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Authorization": f"Bearer {self.token}", "Accept": "application/json",
+                     "Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with self.opener.open(http_request, timeout=30) as response:
+                if response.status != 201:
+                    raise ControllerError(f"Voyager create returned HTTP {response.status}")
+                data = json.load(response)
+        except urllib.error.HTTPError as error:
+            raise ControllerError(f"Voyager create returned HTTP {error.code}") from None
+        except (urllib.error.URLError, TimeoutError, OSError):
+            raise ControllerError("Voyager create connection failed") from None
+        except (ValueError, UnicodeError):
+            raise ControllerError("Voyager create returned invalid JSON") from None
+        if not isinstance(data, dict) or not isinstance(data.get("data"), dict):
+            raise ControllerError("Voyager create returned an invalid response")
+        return positive_integer(data["data"].get("id"), "returned server ID")
+
+    def get_disks(self, server_id):
+        path = f"/servers/{server_id}/disks"
+        request = urllib.request.Request(
+            "https://cloudserver.nz/api/v1" + path,
+            headers={"Authorization": f"Bearer {self.token}", "Accept": "application/json"},
+        )
+        try:
+            with self.opener.open(request, timeout=20) as response:
+                data = json.load(response)
+        except urllib.error.HTTPError as error:
+            raise ControllerError(f"Voyager {path}: HTTP {error.code}") from None
+        except (urllib.error.URLError, TimeoutError, OSError):
+            raise ControllerError(f"Voyager {path}: connection failed") from None
+        except (ValueError, UnicodeError):
+            raise ControllerError(f"Voyager {path}: invalid JSON response") from None
+        if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+            raise ControllerError(f"Voyager {path}: invalid list response")
+        if "meta" in data:
+            meta = data["meta"]
+            if (not isinstance(meta, dict) or meta.get("current_page") != 1
+                    or meta.get("last_page") != 1):
+                raise ControllerError(f"Voyager {path}: unsupported disk pagination")
+        return data["data"]
 
     def list_all(self, path):
         result = []
@@ -172,29 +234,115 @@ def preflight(request, client):
             raise ControllerError(f"{name} disk offer has an unknown size limit")
 
 
+def matching_servers(request, client):
+    servers = client.list_all(f'/projects/{request["project_id"]}/servers')
+    if any(not isinstance(server, dict) or not isinstance(server.get("name"), str)
+           or type(server.get("id")) is not int or server["id"] <= 0 for server in servers):
+        raise ControllerError("Voyager returned invalid server inventory")
+    return [server for server in servers if server["name"].lower() == request["hostname"]]
+
+
+def create(request, client, inventory):
+    # Reserve before any POST. A crash or uncertain response must never be retried automatically.
+    preflight(request, client)
+    keys = client.list_all(f'/projects/{request["project_id"]}/ssh_keys')
+    for key in request["ssh_key_ids"]:
+        find(keys, key, "project SSH key")
+    if matching_servers(request, client):
+        raise ControllerError("a server with this hostname already exists; inspect it before proceeding")
+    inventory.reserve(request)
+    try:
+        server_id = client.create_server(request)
+        inventory.record_server(request, server_id)
+    except ControllerError as error:
+        raise ControllerError(
+            f"{error}. Creation outcome is uncertain; do not retry. "
+            "Reconcile inventory and inspect Voyager"
+        ) from None
+    except (InventoryError, OSError, sqlite3.Error):
+        raise ControllerError(
+            "could not record creation result. Creation outcome is uncertain; do not retry. "
+            "Reconcile inventory and inspect Voyager"
+        ) from None
+    return server_id
+
+
+def reconcile(request, client, inventory):
+    state = inventory.get(request)
+    matches = matching_servers(request, client)
+    candidates = [{"id": server["id"], "status": server.get("status"),
+                   "is_processing": server.get("is_processing")} for server in matches]
+    if state["server_id"] is None:
+        return {"phase": state["phase"], "candidates": candidates,
+                "message": "Creation outcome uncertain; inspect provider inventory manually. No automatic adoption or retry."}
+    if len(matches) != 1 or matches[0]["id"] != state["server_id"]:
+        raise ControllerError("recorded server does not match project inventory uniquely; inspect manually")
+    disks = client.get_disks(state["server_id"])
+    ids = {}
+    for name in request["disks"]:
+        found = [disk for disk in disks if isinstance(disk, dict)
+                 and disk.get("name") == name and disk.get("is_primary") is False]
+        if len(found) != 1 or type(found[0].get("id")) is not int or found[0]["id"] <= 0:
+            raise ControllerError(f"{name} disk not uniquely identifiable; inspect manually")
+        ids[name] = found[0]["id"]
+    if len(set(ids.values())) != len(ids):
+        raise ControllerError("disk IDs are not unique; inspect manually")
+    if state["disk_ids"] is not None and state["disk_ids"] != ids:
+        raise ControllerError("disk identities changed; inspect manually")
+    inventory.record_disks(request, ids)
+    return {"phase": state["phase"], "server_id": state["server_id"],
+            "server": candidates[0], "disk_ids": ids,
+            "message": "IDs recorded; disk size, guest mapping and readiness are not verified."}
+
+
+def read_token():
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            token = getpass.getpass("Voyager API token: ")
+        except getpass.GetPassWarning:
+            raise ControllerError("a terminal with hidden input is required") from None
+    if not token or any(char in token for char in "\r\n"):
+        raise ControllerError("a valid Voyager API token is required")
+    return token
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("validate", "preflight"))
+    parser.add_argument("command", choices=("validate", "preflight", "create", "status", "reconcile"))
     parser.add_argument("request", type=Path, help="path to a non-secret JSON request")
+    parser.add_argument("--inventory", type=Path, help="canonical operator inventory database")
+    parser.add_argument("--authorize-create", action="store_true", help="authorize one billable create")
     args = parser.parse_args(argv)
     try:
         with args.request.open(encoding="utf-8") as file:
             request = validate_request(json.load(file))
+        if args.command in ("create", "status", "reconcile") and args.inventory is None:
+            raise ControllerError("--inventory is required")
+        if args.authorize_create and args.command != "create":
+            raise ControllerError("--authorize-create is only valid for create")
+        if args.command == "create" and not args.authorize_create:
+            raise ControllerError("create requires --authorize-create")
         if args.command == "preflight":
-            with warnings.catch_warnings():
-                warnings.simplefilter("error", getpass.GetPassWarning)
-                try:
-                    token = getpass.getpass("Voyager API token: ")
-                except getpass.GetPassWarning:
-                    raise ControllerError("a terminal with hidden input is required") from None
-            if not token or any(char in token for char in "\r\n"):
-                raise ControllerError("a valid Voyager API token is required")
-            preflight(request, VoyagerClient(token))
+            preflight(request, VoyagerClient(read_token()))
             print("Catalog preflight passed. No resources were created.")
             print("SSH keys, quotas, pricing, connectivity and provisioning are not verified.")
-        else:
+        elif args.command == "validate":
             print("Request is valid. No resources were created.")
-    except (ControllerError, OSError, ValueError, EOFError) as error:
+        else:
+            inventory = Inventory(args.inventory, create=args.command == "create")
+            try:
+                if args.command == "status":
+                    result = inventory.get(request)
+                elif args.command == "create":
+                    result = {"server_id": create(request, VoyagerClient(read_token()), inventory),
+                              "message": "Create accepted; run reconcile. Guest setup is not implemented."}
+                else:
+                    result = reconcile(request, VoyagerClient(read_token()), inventory)
+                print(json.dumps(result, indent=2))
+            finally:
+                inventory.close()
+    except (ControllerError, InventoryError, OSError, ValueError, EOFError, sqlite3.Error) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1
     return 0
