@@ -2,7 +2,7 @@
 
 Haven is a self-contained virtual machine intended to house and run an individual's applications and data. Its applications are accessed through web interfaces and APIs, and its services run in Docker containers.
 
-This repository is at the concept stage. The architecture below describes project goals, not features that are already implemented. Open decisions should be resolved before treating them as implementation requirements.
+This repository is at the concept stage. The architecture below describes project goals, not features that are already implemented. Outstanding work and decisions are tracked in [GitHub Issues](https://github.com/RoundishLeech/Haven/issues).
 
 ## Design principles
 
@@ -23,37 +23,25 @@ Haven is intended to provide a range of personal services, including:
 - Document authoring and storage.
 - Generation and storage of the user's security keys and encryption certificates.
 
-These are goals; the services, interfaces, and deployment details remain to be designed.
+These are goals, not implemented services.
 
 ## Architecture overview
 
 Haven has two architectural tiers:
 
-1. **VM provisioning:** The virtual machine is provisioned in a provider-specific manner. Deployment is intended primarily for self-hosted or Haven-centric hosting environments, rather than AWS or Azure. A vanilla Debian or Proxmox environment is a likely host, but specific platforms and provisioning mechanisms have not yet been selected.
+1. **VM provisioning:** The virtual machine is provisioned in a provider-specific manner. Deployment is intended primarily for self-hosted or Haven-centric hosting environments, rather than AWS or Azure. Debian and Proxmox are candidate hosts.
 2. **The user's Haven:** Inside the VM, each user's Haven is a controlled environment set up from scratch when it is created. Its operating system, containerized services, and encrypted storage form the internal environment described below, separate from provider-specific provisioning.
 
 The proposed guest uses an immutable OS image, an unencrypted bootstrap disk for ingress and authentication, and separate encrypted user data disks. Bootstrap services are intended to run while user data remains locked. See the [architecture and unlock diagrams](docs/architecture.md) for the trust boundaries and startup sequence.
 
-- **Ingress:** NGINX is the reverse proxy for ingress. Haven should also provide firewall functionality. Haven accepts email traffic directly, including SMTP; the exact protocols, proxy configuration, network rules, and service exposure remain to be defined.
+- **Ingress:** NGINX is the proposed reverse proxy for ingress. Haven should also provide firewall functionality and accept standard email traffic directly.
 - **Runtime:** Docker runs the services and manages their runtime dependencies. The immutable VM operating system provides the underlying host environment.
-- **Identity and authentication:** Haven envisions using the open-source Authentik project as a single identity provider for access to Haven. The intended approach is common authentication at the reverse proxy: unauthenticated web clients are redirected to Authentik's SSO page, then returned to the requested application after authentication. This aims to reduce application-specific authentication configuration; integration details and API authentication remain to be designed. MFA methods are to be confirmed, with TOTP likely initially and WebAuthn later. Recovery options remain to be defined.
-- **Storage:** Separate user data disks are encrypted with the user's keys. The unencrypted bootstrap disk contains sensitive operational state and requires protection. Encryption implementation, key management, backup, and recovery are not yet specified.
-- **Keys and certificates:** Haven should generate and store security keys and encryption certificates. How these are protected and recovered, including the keys needed to unlock storage, remains to be designed.
+- **Identity and authentication:** Haven envisions using the open-source Authentik project as a single identity provider. The intended approach is common authentication at the reverse proxy: unauthenticated web clients are redirected to Authentik's SSO page, then returned to the requested application after authentication.
+- **Storage:** Separate user data disks are encrypted with the user's keys. The unencrypted bootstrap disk contains sensitive operational state and requires protection.
+- **Keys and certificates:** Haven should generate and store security keys and encryption certificates under user control.
 
 ## Provisioning
 
-See the [Debian provisioning design](docs/provisioning.md) for a proposed host and guest setup sequence, candidate components, and unresolved decisions.
+See the [Debian provisioning design](docs/provisioning.md) for a proposed host and guest setup sequence and candidate components.
 
-The [hosting provider environment](docs/hosting-provider.md) describes infrastructure prerequisites for operating multiple isolated Havens. A separate self-hosting environment document is planned.
-
-## Open design questions
-
-- Which virtualization platforms and Haven-centric hosting environments should be supported, and how should provider-specific provisioning work?
-- How will the user securely supply an unlock secret at startup and recover encrypted storage if keys are lost?
-- Which email protocols are required, and how will NGINX proxy them?
-- What firewall behavior and network exposure are required, including interactions with Docker networking?
-- How will the immutable operating system and containerized services be updated and rolled back?
-- How will APIs authenticate, and how will applications integrate with proxy authentication where additional configuration is needed?
-- Which MFA methods and recovery options will be supported?
-- What are the authorization, backup, and disaster-recovery requirements?
-- Which capabilities should be included in the first usable release?
+The [hosting provider environment](docs/hosting-provider.md) describes infrastructure prerequisites for operating multiple isolated Havens.
