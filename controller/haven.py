@@ -155,6 +155,9 @@ class VoyagerClient:
             response = self.get_page(path, page)
             if not isinstance(response, dict) or not isinstance(response.get("data"), list):
                 raise ControllerError(f"Voyager {path}: invalid list response")
+            if (page == 1 and re.fullmatch(r"/projects/[1-9][0-9]*/ssh_keys", path)
+                    and "meta" not in response and "links" not in response):
+                return response["data"]
             meta = response.get("meta")
             if (not isinstance(meta, dict) or type(meta.get("current_page")) is not int
                     or meta["current_page"] != page or type(meta.get("last_page")) is not int

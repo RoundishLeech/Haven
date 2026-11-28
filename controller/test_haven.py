@@ -102,6 +102,30 @@ class PreflightTests(unittest.TestCase):
             with self.assertRaises(haven.ControllerError):
                 client.list_all("/projects")
 
+    def test_project_ssh_keys_accepts_unpaginated_response(self):
+        client = haven.VoyagerClient("test-token")
+        with patch.object(client, "get_page", return_value={"data": [{"id": 7}]}) as get_page:
+            self.assertEqual(client.list_all("/projects/1/ssh_keys"), [{"id": 7}])
+            get_page.assert_called_once_with("/projects/1/ssh_keys", 1)
+
+    def test_missing_pagination_is_rejected_except_unpaginated_ssh_keys(self):
+        client = haven.VoyagerClient("test-token")
+        for path, response in [
+            ("/projects/1/servers", {"data": []}),
+            ("/projects/1/ssh_keys", {"data": [], "links": {"next": "page2"}}),
+            ("/projects/1/ssh_keys", {"data": [], "meta": None}),
+        ]:
+            with self.subTest(path=path, response=response):
+                with patch.object(client, "get_page", return_value=response):
+                    with self.assertRaises(haven.ControllerError):
+                        client.list_all(path)
+        with patch.object(client, "get_page", side_effect=[
+            {"data": [], "meta": {"current_page": 1, "last_page": 2}},
+            {"data": []},
+        ]):
+            with self.assertRaises(haven.ControllerError):
+                client.list_all("/projects/1/ssh_keys")
+
     def test_http_errors_do_not_include_body_or_token(self):
         client = haven.VoyagerClient("sensitive-token")
         with patch.object(client.opener, "open", side_effect=urllib.error.HTTPError(
