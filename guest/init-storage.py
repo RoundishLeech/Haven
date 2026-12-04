@@ -41,7 +41,7 @@ def inspect_disk(path, size_gib):
         raise StorageError(f"cannot identify {path} uniquely")
     disk = disks[0]
     if (disk.get("type") != "disk" or disk.get("size") != size_gib * 1024**3
-            or disk.get("children") or disk.get("mountpoints") != [None]):
+            or disk.get("children") or disk.get("mountpoints") not in ([], [None])):
         raise StorageError(f"{path} has unexpected size, type, partitions, holders or mounts")
     kname = disk.get("kname")
     if not isinstance(kname, str) or not kname or "/" in kname:

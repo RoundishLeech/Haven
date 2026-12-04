@@ -35,10 +35,14 @@ class DiskInspectionTests(unittest.TestCase):
             return storage.inspect_disk(self.path, 50)
 
     def test_blank_disk_accepted(self):
-        self.assertEqual(self.inspect(), self.path)
+        for mountpoints in ([], [None]):
+            with self.subTest(mountpoints=mountpoints):
+                self.disk["mountpoints"] = mountpoints
+                self.assertEqual(self.inspect(), self.path)
 
     def test_rejects_mounted_partitioned_wrong_sized_or_signed_disk(self):
-        for field, value in (("mountpoints", ["/"]), ("children", [{"type": "part"}]),
+        for field, value in (("mountpoints", ["/"]), ("mountpoints", [None, "/mnt"]),
+                             ("mountpoints", None), ("children", [{"type": "part"}]),
                              ("size", 20 * 1024**3), ("type", "part")):
             with self.subTest(field=field):
                 old = self.disk.get(field)
