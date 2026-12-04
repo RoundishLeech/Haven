@@ -1,6 +1,7 @@
 import copy
 import io
 import json
+import subprocess
 import tempfile
 import unittest
 import urllib.error
@@ -67,6 +68,29 @@ class RequestTests(unittest.TestCase):
                 request.update(changes)
                 with self.assertRaises(haven.ControllerError):
                     haven.validate_request(request)
+
+
+class GuestProbeTests(unittest.TestCase):
+    def test_guest_probe_creates_success_marker(self):
+        source = (Path(__file__).parent.parent / "guest" / "first-boot-probe.sh").read_text()
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "haven"
+            script = source.replace("/var/lib/haven", str(target))
+            result = subprocess.run(["/bin/sh", "-eu"], input=script, text=True,
+                                    capture_output=True, check=True)
+            self.assertIn("Haven first-boot probe completed.", result.stdout)
+            self.assertEqual((target / "first-boot-probe").read_text(),
+                             "Haven first-boot probe completed. Guest provisioning has not been performed.\n")
+
+    def test_guest_probe_fails_when_status_directory_cannot_be_created(self):
+        source = (Path(__file__).parent.parent / "guest" / "first-boot-probe.sh").read_text()
+        with tempfile.TemporaryDirectory() as directory:
+            target = Path(directory) / "haven"
+            target.write_text("not a directory")
+            script = source.replace("/var/lib/haven", str(target))
+            result = subprocess.run(["/bin/sh", "-eu"], input=script, text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertNotIn("probe completed", result.stdout)
 
 
 class TokenTests(unittest.TestCase):
@@ -180,18 +204,34 @@ class PreflightTests(unittest.TestCase):
         client = haven.VoyagerClient("test-token")
         response = io.BytesIO(b'{"data":{"id":42}}')
         response.status = 201
+        user_data = haven.first_boot_user_data()
         with patch.object(client.opener, "open", return_value=response) as send:
-            self.assertEqual(client.create_server(REQUEST), 42)
+            self.assertEqual(client.create_server(REQUEST, user_data), 42)
         http_request = send.call_args.args[0]
         self.assertEqual(http_request.get_method(), "POST")
         self.assertEqual(json.loads(http_request.data), {
             "name": REQUEST["hostname"], "plan_id": 39, "location_id": 1,
             "os_image_version_id": 59, "ssh_keys": [1],
+            "user_data": user_data,
             "additional_disks": [
                 {"name": "bootstrap", "size": 50, "offer_id": 1},
                 {"name": "sacred", "size": 20, "offer_id": 1},
             ],
         })
+
+    def test_user_data_installs_and_runs_guest_probe_without_credentials(self):
+        user_data = haven.first_boot_user_data()
+        self.assertTrue(user_data.startswith("#cloud-config\n"))
+        config = json.loads(user_data.removeprefix("#cloud-config\n"))
+        script = (Path(__file__).parent.parent / "guest" / "first-boot-probe.sh").read_text()
+        self.assertEqual(config["write_files"], [{
+            "path": "/usr/local/lib/haven/first-boot-probe.sh",
+            "permissions": "0755", "content": script,
+        }])
+        self.assertEqual(config["runcmd"], [
+            ["/bin/sh", "-eu", "/usr/local/lib/haven/first-boot-probe.sh"]
+        ])
+        self.assertNotIn("VOYAGER_API_TOKEN", user_data)
 
     def test_delete_uses_server_endpoint_and_requires_valid_task(self):
         client = haven.VoyagerClient("test-token")
@@ -238,8 +278,9 @@ class CreationClient(FakeClient):
             {"id": 102, "name": "sacred", "is_primary": False, "size": 20},
         ]
 
-    def create_server(self, request):
+    def create_server(self, request, user_data):
         self.calls += 1
+        self.user_data = user_data
         return 42
 
     def get_disks(self, server_id):
@@ -261,6 +302,7 @@ class LifecycleTests(unittest.TestCase):
     def test_create_and_inspect(self):
         self.assertEqual(haven.create(REQUEST, self.client), 42)
         self.assertEqual(self.client.calls, 1)
+        self.assertEqual(self.client.user_data, haven.first_boot_user_data())
         self.assertEqual(haven.inspect(REQUEST, self.client)["servers"], [])
         self.set_server()
         server = haven.inspect(REQUEST, self.client)["servers"][0]
@@ -278,13 +320,19 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(json.loads(output.getvalue())["servers"][0]["id"], 42)
 
     def test_ambiguous_create_sends_only_one_request(self):
-        def timeout(request):
+        def timeout(request, user_data):
             self.client.calls += 1
             raise haven.ControllerError("timeout")
         self.client.create_server = timeout
         with self.assertRaisesRegex(haven.ControllerError, "uncertain; do not retry"):
             haven.create(REQUEST, self.client)
         self.assertEqual(self.client.calls, 1)
+
+    def test_missing_guest_script_stops_before_create(self):
+        with patch.object(Path, "read_text", side_effect=OSError("missing")):
+            with self.assertRaisesRegex(haven.ControllerError, "no create request sent"):
+                haven.create(REQUEST, self.client)
+        self.assertEqual(self.client.calls, 0)
 
     def test_existing_server_blocks_creation(self):
         self.client.catalog["/projects/1/servers"] = [{"id": 99, "name": REQUEST["hostname"]}]

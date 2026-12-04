@@ -58,6 +58,25 @@ def validate_request(value):
     return value
 
 
+def first_boot_user_data():
+    script_path = Path(__file__).resolve().parent.parent / "guest" / "first-boot-probe.sh"
+    try:
+        script = script_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        raise ControllerError("could not read guest first-boot probe; no create request sent") from None
+    if not script.startswith("#!/bin/sh\n"):
+        raise ControllerError("invalid guest first-boot probe; no create request sent")
+    config = {
+        "write_files": [{
+            "path": "/usr/local/lib/haven/first-boot-probe.sh",
+            "permissions": "0755",
+            "content": script,
+        }],
+        "runcmd": [["/bin/sh", "-eu", "/usr/local/lib/haven/first-boot-probe.sh"]],
+    }
+    return "#cloud-config\n" + json.dumps(config, ensure_ascii=True) + "\n"
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -86,7 +105,7 @@ class VoyagerClient:
         except (ValueError, UnicodeError):
             raise ControllerError(f"Voyager {path}: invalid JSON response") from None
 
-    def create_server(self, request):
+    def create_server(self, request, user_data):
         path = f'/projects/{request["project_id"]}/servers'
         payload = {
             "name": request["hostname"],
@@ -94,6 +113,7 @@ class VoyagerClient:
             "location_id": request["location_id"],
             "os_image_version_id": request["os_image_version_id"],
             "ssh_keys": request["ssh_key_ids"],
+            "user_data": user_data,
             "additional_disks": [
                 {"name": name, "size": disk["size_gib"], "offer_id": disk["offer_id"]}
                 for name, disk in request["disks"].items()
@@ -274,6 +294,7 @@ def matching_servers(request, client):
 
 
 def create(request, client):
+    user_data = first_boot_user_data()
     preflight(request, client)
     keys = client.list_all(f'/projects/{request["project_id"]}/ssh_keys')
     for key in request["ssh_key_ids"]:
@@ -281,7 +302,7 @@ def create(request, client):
     if matching_servers(request, client):
         raise ControllerError("a server with this hostname already exists; inspect it before proceeding")
     try:
-        server_id = client.create_server(request)
+        server_id = client.create_server(request, user_data)
     except (ControllerError, KeyboardInterrupt) as error:
         raise ControllerError(
             f"Create failed or was interrupted ({error}). Creation outcome is uncertain; do not retry. "

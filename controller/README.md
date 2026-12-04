@@ -1,6 +1,6 @@
 # Pilot controller
 
-This Python 3 standard-library CLI validates a non-secret request and uses Voyager to inspect, create and delete a pilot VM. It does not use a local controller inventory. The create path was previously exercised live; the stateless workflow and deletion have not been verified against the live API. The controller does not configure the guest or DNS, initialize disks, or verify guest disk mapping or persistence.
+This Python 3 standard-library CLI validates a non-secret request and uses Voyager to inspect, create and delete a pilot VM. It does not use a local controller inventory. Create sends a non-secret cloud-init first-boot probe, which has not been verified against the live API. The stateless workflow and deletion have not been verified against the live API. The controller does not configure the guest or DNS, initialize disks, or verify guest disk mapping or persistence.
 
 The pilot disks are unencrypted: **use disposable test data only**. A VM may incur charges, and deleting it may delete its disks and data. Before creating or deleting anything, check pricing, quotas, firewall and network exposure, and the intended SSH key.
 
@@ -25,6 +25,16 @@ python3 controller/haven.py create request.json --env-file .env --authorize-crea
 ```
 
 Status queries Voyager for matching servers in the configured project and their disks. It reports all matches and warns about incomplete details. Server status does not establish guest readiness; disk IDs do not establish guest device mapping. Create checks the catalog, project SSH keys and project server inventory and refuses a matching hostname before sending one billable POST. It prints the returned server ID; acceptance does not mean guest setup succeeded.
+
+Create includes `guest/first-boot-probe.sh` as cloud-init user data. On the first boot of a newly created VM, it writes `/var/lib/haven/first-boot-probe` and logs a completion message; it does not initialize disks or install services. It is not applied retroactively to an existing VM. On the guest, inspect it with:
+
+```sh
+cloud-init status --long
+cat /var/lib/haven/first-boot-probe
+sudo grep -F 'Haven first-boot probe completed.' /var/log/cloud-init-output.log
+```
+
+The marker confirms only that the probe ran, not that cloud-init or Haven setup succeeded as a whole. If it is absent, inspect `/var/log/cloud-init.log` and `/var/log/cloud-init-output.log`; these may contain sensitive operational information. Do not put credentials in the guest script or user data.
 
 **Coordinate operators manually:** an inventory check is not a lock, and two independent runs can create duplicates. The script does not retain previous requests or their outcomes. After a timeout, interruption, error or unclear result, do not retry create or delete. Inspect Voyager's inventory and tasks, resolve the outcome manually and confirm it is safe before acting again. An absent server is not proof that an interrupted request will not complete later; contact Voyager if necessary.
 
