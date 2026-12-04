@@ -42,6 +42,8 @@ The marker confirms only that initialization reported both mounts, not that gues
 
 After successful disk initialization, `guest/setup-runtime.py` installs Debian's `docker.io` and `containerd` packages using the configured Debian repositories. Package versions are not pinned, and repository access is required. The installer masks daemon startup until their settings and systemd guards are installed. Docker's data-root and containerd's root are placed under `/srv/haven/bootstrap/runtime`. Both services require the bootstrap mount and check its saved filesystem UUID at startup; losing the mount stops the services. A pre-existing runtime or configuration causes setup to stop rather than migrate or overwrite it.
 
+Package index refresh retries transient failures and stops if any repository remains unavailable; installation retains the preconfigured package configuration files without prompting. If runtime setup fails, leave the daemon masks in place, inspect the logs and rebuild a fresh disposable VM rather than rerunning the first-boot scripts.
+
 On the guest, check runtime setup with:
 
 ```sh

@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import tomllib
 import uuid
 from pathlib import Path
@@ -28,6 +29,20 @@ def verify_mount():
     ).stdout.strip()
     if not os.path.ismount(BOOTSTRAP) or actual != expected:
         raise RuntimeError("bootstrap disk is missing or has the wrong UUID")
+
+
+def update_packages(env):
+    for attempt in range(1, 7):
+        try:
+            command("apt-get", "-o", "APT::Update::Error-Mode=any",
+                    "-o", "Acquire::http::Timeout=15", "update", env=env)
+            return
+        except subprocess.CalledProcessError:
+            if attempt == 6:
+                raise
+            print(f"Package index refresh failed (attempt {attempt}/6); retrying in 15 seconds.",
+                  file=sys.stderr, flush=True)
+            time.sleep(15)
 
 
 def setup():
@@ -60,8 +75,9 @@ def setup():
     command("systemctl", "daemon-reload")
     env = os.environ.copy()
     env["DEBIAN_FRONTEND"] = "noninteractive"
-    command("apt-get", "update", env=env)
-    command("apt-get", "install", "-y", "--no-install-recommends", "docker.io", "containerd", env=env)
+    update_packages(env)
+    command("apt-get", "install", "-y", "--no-install-recommends",
+            "-o", "Dpkg::Options::=--force-confold", "docker.io", "containerd", env=env)
     verify_mount()
     docker_config = json.loads((ETC / "docker/daemon.json").read_text(encoding="utf-8"))
     containerd_config = subprocess.run(

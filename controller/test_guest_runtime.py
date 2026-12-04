@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -73,6 +74,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(self.commands[0][:2], ("systemctl", "mask"))
         self.assertTrue((self.state / "runtime-ready").exists())
         self.assertLess(self.commands.index(("apt-get", "install", "-y", "--no-install-recommends",
+                                             "-o", "Dpkg::Options::=--force-confold",
                                              "docker.io", "containerd")),
                         self.commands.index(("systemctl", "unmask", "docker.service", "docker.socket",
                                              "containerd.service")))
@@ -88,6 +90,29 @@ class RuntimeTests(unittest.TestCase):
                 runtime.setup()
         self.assertFalse(any(args[:2] == ("systemctl", "unmask") for args in self.commands))
         self.assertFalse((self.state / "runtime-ready").exists())
+
+    def test_failed_index_refresh_retries_then_stops_before_install(self):
+        def fail(*args, env=None):
+            self.commands.append(args)
+            if args[0] == "apt-get":
+                raise subprocess.CalledProcessError(100, args)
+        with patch.object(runtime, "verify_mount"), patch.object(runtime.shutil, "which", return_value=None), \
+                patch.object(runtime, "command", side_effect=fail), patch.object(runtime.time, "sleep") as sleep:
+            with self.assertRaises(subprocess.CalledProcessError):
+                runtime.setup()
+        updates = [args for args in self.commands if args[0] == "apt-get"]
+        self.assertEqual(len(updates), 6)
+        self.assertTrue(all("APT::Update::Error-Mode=any" in args for args in updates))
+        self.assertEqual(sleep.call_count, 5)
+        self.assertFalse(any(args[:2] == ("systemctl", "unmask") for args in self.commands))
+        self.assertFalse((self.state / "runtime-ready").exists())
+
+    def test_index_refresh_retries_transient_error(self):
+        with patch.object(runtime, "command", side_effect=[subprocess.CalledProcessError(100, "apt"), None]) as command, \
+                patch.object(runtime.time, "sleep") as sleep:
+            runtime.update_packages({})
+        self.assertEqual(command.call_count, 2)
+        sleep.assert_called_once_with(15)
 
     def test_unexpected_runtime_root_does_not_mark_ready(self):
         with patch.object(runtime, "verify_mount"), patch.object(runtime.shutil, "which", return_value=None), \
