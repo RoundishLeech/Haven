@@ -4,11 +4,11 @@ import json
 import tempfile
 import unittest
 import urllib.error
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
 import haven
-from inventory import Inventory, InventoryError
 
 
 REQUEST = json.loads((Path(__file__).parent / "example-request.json").read_text())
@@ -193,10 +193,36 @@ class PreflightTests(unittest.TestCase):
             ],
         })
 
+    def test_delete_uses_server_endpoint_and_requires_valid_task(self):
+        client = haven.VoyagerClient("test-token")
+        response = io.BytesIO(b'{"data":{"id":25,"status":"queued"}}')
+        response.status = 200
+        with patch.object(client.opener, "open", return_value=response) as send:
+            self.assertEqual(client.delete_server(42), {"id": 25, "status": "queued"})
+        request = send.call_args.args[0]
+        self.assertEqual(request.get_method(), "DELETE")
+        self.assertEqual(request.full_url, "https://cloudserver.nz/api/v1/servers/42")
+        response = io.BytesIO(b'{"data":{"id":25}}')
+        response.status = 200
+        with patch.object(client.opener, "open", return_value=response):
+            with self.assertRaisesRegex(haven.ControllerError, "task status"):
+                client.delete_server(42)
+
+    def test_disk_inventory_rejects_another_page(self):
+        client = haven.VoyagerClient("test-token")
+        for data in (
+            {"data": [], "links": {"next": "page2"}},
+            {"data": [], "meta": {"current_page": 1, "last_page": 2}},
+        ):
+            with self.subTest(data=data), patch.object(
+                    client.opener, "open", return_value=io.BytesIO(json.dumps(data).encode())):
+                with self.assertRaisesRegex(haven.ControllerError, "pagination"):
+                    client.get_disks(42)
+
     def test_create_requires_authorization_before_prompt(self):
         path = str(Path(__file__).parent / "example-request.json")
         with patch.object(haven, "read_token") as read_token:
-            self.assertEqual(haven.main(["create", path, "--inventory", "unused.sqlite"]), 1)
+            self.assertEqual(haven.main(["create", path]), 1)
             read_token.assert_not_called()
 
 
@@ -206,9 +232,10 @@ class CreationClient(FakeClient):
         self.catalog["/projects/1/ssh_keys"] = [{"id": 1}]
         self.catalog["/projects/1/servers"] = []
         self.calls = 0
+        self.delete_calls = 0
         self.disks = [
-            {"id": 101, "name": "bootstrap", "is_primary": False},
-            {"id": 102, "name": "sacred", "is_primary": False},
+            {"id": 101, "name": "bootstrap", "is_primary": False, "size": 50},
+            {"id": 102, "name": "sacred", "is_primary": False, "size": 20},
         ]
 
     def create_server(self, request):
@@ -218,105 +245,174 @@ class CreationClient(FakeClient):
     def get_disks(self, server_id):
         return self.disks
 
+    def delete_server(self, server_id):
+        self.delete_calls += 1
+        return {"id": 25, "status": "queued"}
 
-class InventoryTests(unittest.TestCase):
+class LifecycleTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        self.path = Path(self.tmp.name) / "inventory.sqlite"
-        self.inventory = Inventory(self.path, create=True)
-        self.addCleanup(self.inventory.close)
         self.client = CreationClient()
 
-    def test_create_record_and_resume_reconcile(self):
-        self.assertEqual(haven.create(REQUEST, self.client, self.inventory), 42)
+    def set_server(self):
         self.client.catalog["/projects/1/servers"] = [
-            {"id": 42, "name": REQUEST["hostname"], "status": "running", "is_processing": False}
+            {"id": 42, "name": REQUEST["hostname"], "status": "started", "is_processing": False}
         ]
-        other_session = Inventory(self.path)
-        self.addCleanup(other_session.close)
-        result = haven.reconcile(REQUEST, self.client, other_session)
-        self.assertEqual(result["disk_ids"], {"bootstrap": 101, "sacred": 102})
-        self.assertEqual(self.inventory.get(REQUEST)["disk_ids"], result["disk_ids"])
-        haven.reconcile(REQUEST, self.client, other_session)
-        with self.assertRaises((haven.ControllerError, InventoryError)):
-            haven.create(REQUEST, self.client, self.inventory)
-        self.assertEqual(self.client.calls, 1)
 
-    def test_ambiguous_create_never_retries(self):
+    def test_create_and_inspect(self):
+        self.assertEqual(haven.create(REQUEST, self.client), 42)
+        self.assertEqual(self.client.calls, 1)
+        self.assertEqual(haven.inspect(REQUEST, self.client)["servers"], [])
+        self.set_server()
+        server = haven.inspect(REQUEST, self.client)["servers"][0]
+        self.assertEqual(server["id"], 42)
+        self.assertEqual([disk["id"] for disk in server["disks"]], [101, 102])
+
+    def test_status_command_uses_env_file_without_inventory(self):
+        self.set_server()
+        path = str(Path(__file__).parent / "example-request.json")
+        with patch.object(haven, "read_token", return_value="token") as token, \
+                patch.object(haven, "VoyagerClient", return_value=self.client), \
+                redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(haven.main(["status", path, "--env-file", ".env"]), 0)
+        token.assert_called_once_with(Path(".env"))
+        self.assertEqual(json.loads(output.getvalue())["servers"][0]["id"], 42)
+
+    def test_ambiguous_create_sends_only_one_request(self):
         def timeout(request):
             self.client.calls += 1
             raise haven.ControllerError("timeout")
         self.client.create_server = timeout
-        with self.assertRaisesRegex(haven.ControllerError, "uncertain"):
-            haven.create(REQUEST, self.client, self.inventory)
-        self.assertEqual(self.inventory.get(REQUEST)["phase"], "create_pending")
-        self.assertIn("uncertain", haven.reconcile(REQUEST, self.client, self.inventory)["message"])
-        with self.assertRaises(InventoryError):
-            haven.create(REQUEST, self.client, self.inventory)
+        with self.assertRaisesRegex(haven.ControllerError, "uncertain; do not retry"):
+            haven.create(REQUEST, self.client)
         self.assertEqual(self.client.calls, 1)
-
-    def test_crash_after_reservation_fails_closed(self):
-        self.inventory.reserve(REQUEST)
-        with self.assertRaises(InventoryError):
-            haven.create(REQUEST, self.client, self.inventory)
-        self.assertEqual(self.client.calls, 0)
 
     def test_existing_server_blocks_creation(self):
         self.client.catalog["/projects/1/servers"] = [{"id": 99, "name": REQUEST["hostname"]}]
         with self.assertRaisesRegex(haven.ControllerError, "already exists"):
-            haven.create(REQUEST, self.client, self.inventory)
+            haven.create(REQUEST, self.client)
         self.assertEqual(self.client.calls, 0)
-
-    def test_changed_request_rejected(self):
-        self.inventory.reserve(REQUEST)
-        changed = copy.deepcopy(REQUEST)
-        changed["plan_id"] = 30
-        with self.assertRaisesRegex(InventoryError, "differs"):
-            self.inventory.get(changed)
 
     def test_missing_ssh_key_blocks_creation(self):
         self.client.catalog["/projects/1/ssh_keys"] = []
         with self.assertRaises(haven.ControllerError):
-            haven.create(REQUEST, self.client, self.inventory)
+            haven.create(REQUEST, self.client)
         self.assertEqual(self.client.calls, 0)
 
-    def test_ambiguous_or_changed_disks_are_not_recorded(self):
-        haven.create(REQUEST, self.client, self.inventory)
-        self.client.catalog["/projects/1/servers"] = [{"id": 42, "name": REQUEST["hostname"]}]
-        self.client.disks.append({"id": 103, "name": "bootstrap", "is_primary": False})
-        with self.assertRaisesRegex(haven.ControllerError, "uniquely"):
-            haven.reconcile(REQUEST, self.client, self.inventory)
-        self.assertIsNone(self.inventory.get(REQUEST)["disk_ids"])
-        self.client.disks.pop()
-        haven.reconcile(REQUEST, self.client, self.inventory)
-        self.client.disks[0]["id"] = 104
-        with self.assertRaisesRegex(haven.ControllerError, "changed"):
-            haven.reconcile(REQUEST, self.client, self.inventory)
+    def test_multiple_matches_are_visible_and_block_delete(self):
+        self.set_server()
+        self.client.catalog["/projects/1/servers"].append({"id": 43, "name": REQUEST["hostname"]})
+        self.assertEqual(len(haven.inspect(REQUEST, self.client)["servers"]), 2)
+        with self.assertRaisesRegex(haven.ControllerError, "one matching"):
+            haven.delete(REQUEST, self.client, 42)
+        self.assertEqual(self.client.delete_calls, 0)
 
-    def test_unique_reservation_across_connections(self):
-        other_session = Inventory(self.path)
-        self.addCleanup(other_session.close)
-        self.inventory.reserve(REQUEST)
-        with self.assertRaises(InventoryError):
-            other_session.reserve(REQUEST)
-        self.assertEqual(other_session.get(REQUEST)["phase"], "create_pending")
+    def test_wrong_id_and_bad_disk_inventory_block_delete(self):
+        self.set_server()
+        with self.assertRaisesRegex(haven.ControllerError, "one matching"):
+            haven.delete(REQUEST, self.client, 43)
+        self.client.disks[0]["id"] = None
+        with self.assertRaisesRegex(haven.ControllerError, "disk inventory"):
+            haven.delete(REQUEST, self.client, 42)
+        self.assertEqual(self.client.delete_calls, 0)
 
-    def test_record_failure_keeps_pending_intent(self):
-        with patch.object(self.inventory, "record_server", side_effect=InventoryError("disk error")):
-            with self.assertRaisesRegex(haven.ControllerError, "uncertain"):
-                haven.create(REQUEST, self.client, self.inventory)
-        self.assertEqual(self.inventory.get(REQUEST)["phase"], "create_pending")
-        with self.assertRaises(InventoryError):
-            haven.create(REQUEST, self.client, self.inventory)
-        self.assertEqual(self.client.calls, 1)
+    def test_incomplete_inventory_warns_and_blocks_delete(self):
+        self.set_server()
+        del self.client.disks[0]["size"]
+        self.assertTrue(haven.inspect(REQUEST, self.client)["warnings"])
+        with self.assertRaisesRegex(haven.ControllerError, "incomplete"):
+            haven.delete(REQUEST, self.client, 42)
+        self.assertEqual(self.client.delete_calls, 0)
 
-    def test_conflicting_disk_update_is_rejected(self):
-        self.inventory.reserve(REQUEST)
-        self.inventory.record_server(REQUEST, 42)
-        self.inventory.record_disks(REQUEST, {"bootstrap": 101, "sacred": 102})
-        with self.assertRaises(InventoryError):
-            self.inventory.record_disks(REQUEST, {"bootstrap": 103, "sacred": 102})
+    def test_delete_requires_authorization_and_server_id_before_token(self):
+        path = str(Path(__file__).parent / "example-request.json")
+        for args in (["delete", path], ["delete", path, "--authorize-delete"],
+                     ["delete", path, "--authorize-delete", "--server-id", "0"]):
+            with self.subTest(args=args), patch.object(haven, "read_token") as token:
+                self.assertEqual(haven.main(args), 1)
+                token.assert_not_called()
+
+    def test_delete_requires_confirmation(self):
+        self.set_server()
+        with patch("builtins.input", return_value="no"), redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(haven.ControllerError, "no delete request sent"):
+                haven.delete(REQUEST, self.client, 42)
+        self.assertEqual(self.client.delete_calls, 0)
+
+    def test_changed_target_after_confirmation_blocks_delete(self):
+        self.set_server()
+        def confirm(prompt):
+            self.client.disks[0]["id"] = 103
+            return "DELETE 42"
+        with patch("builtins.input", side_effect=confirm), redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(haven.ControllerError, "inventory changed"):
+                haven.delete(REQUEST, self.client, 42)
+        self.assertEqual(self.client.delete_calls, 0)
+
+    def test_delete_submitted_once_and_completion_unverified(self):
+        self.set_server()
+        with patch("builtins.input", return_value="DELETE 42"), redirect_stdout(io.StringIO()) as output:
+            with self.assertRaisesRegex(haven.ControllerError, "Deletion and billing cessation are unverified"):
+                haven.delete(REQUEST, self.client, 42)
+        self.assertIn('"id": 101', output.getvalue())
+        self.assertIn('"id": 25', output.getvalue())
+        self.assertEqual(self.client.delete_calls, 1)
+
+    def test_delete_command_reports_unverified_even_if_server_disappears(self):
+        self.set_server()
+        path = str(Path(__file__).parent / "example-request.json")
+        def accepted(server_id):
+            self.client.delete_calls += 1
+            self.client.catalog["/projects/1/servers"] = []
+            return {"id": 25, "status": "queued"}
+        self.client.delete_server = accepted
+        with patch.object(haven, "read_token", return_value="token"), \
+                patch.object(haven, "VoyagerClient", return_value=self.client), \
+                patch("builtins.input", return_value="DELETE 42"), \
+                redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(haven.main(["delete", path, "--env-file", ".env",
+                                         "--server-id", "42", "--authorize-delete"]), 1)
+        self.assertIn('"delete_task"', output.getvalue())
+        self.assertIn("Deletion and billing cessation are unverified", errors.getvalue())
+        self.assertEqual(self.client.delete_calls, 1)
+
+    def test_delete_timeout_is_not_retried(self):
+        self.set_server()
+        def timeout(server_id):
+            self.client.delete_calls += 1
+            raise haven.ControllerError("timeout")
+        self.client.delete_server = timeout
+        with patch("builtins.input", return_value="DELETE 42"), redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(haven.ControllerError, "uncertain; do not retry"):
+                haven.delete(REQUEST, self.client, 42)
+        self.assertEqual(self.client.delete_calls, 1)
+
+    def test_post_delete_inventory_failure_reports_uncertain(self):
+        self.set_server()
+        original = self.client.list_all
+        reads = 0
+        def list_all(path):
+            nonlocal reads
+            if path == "/projects/1/servers":
+                reads += 1
+                if reads == 3:
+                    raise haven.ControllerError("inventory unavailable")
+            return original(path)
+        self.client.list_all = list_all
+        with patch("builtins.input", return_value="DELETE 42"), redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(haven.ControllerError, "task 25 was submitted.*unverified"):
+                haven.delete(REQUEST, self.client, 42)
+        self.assertEqual(self.client.delete_calls, 1)
+
+    def test_server_inventory_failure_blocks_creation(self):
+        original = self.client.list_all
+        def list_all(path):
+            if path == "/projects/1/servers":
+                raise haven.ControllerError("inventory unavailable")
+            return original(path)
+        self.client.list_all = list_all
+        with self.assertRaisesRegex(haven.ControllerError, "inventory unavailable"):
+            haven.create(REQUEST, self.client)
+        self.assertEqual(self.client.calls, 0)
 
 if __name__ == "__main__":
     unittest.main()

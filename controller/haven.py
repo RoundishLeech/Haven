@@ -5,15 +5,12 @@ import argparse
 import getpass
 import json
 import re
-import sqlite3
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
 import warnings
 from pathlib import Path
-
-from inventory import Inventory, InventoryError
 
 
 class ControllerError(Exception):
@@ -124,6 +121,32 @@ class VoyagerClient:
             raise ControllerError("Voyager create returned an invalid response")
         return positive_integer(data["data"].get("id"), "returned server ID")
 
+    def delete_server(self, server_id):
+        path = f"/servers/{server_id}"
+        request = urllib.request.Request(
+            "https://cloudserver.nz/api/v1" + path,
+            headers={"Authorization": f"Bearer {self.token}", "Accept": "application/json"},
+            method="DELETE",
+        )
+        try:
+            with self.opener.open(request, timeout=30) as response:
+                if response.status != 200:
+                    raise ControllerError(f"Voyager delete returned HTTP {response.status}")
+                data = json.load(response)
+        except urllib.error.HTTPError as error:
+            raise ControllerError(f"Voyager delete returned HTTP {error.code}") from None
+        except (urllib.error.URLError, TimeoutError, OSError):
+            raise ControllerError("Voyager delete connection failed") from None
+        except (ValueError, UnicodeError):
+            raise ControllerError("Voyager delete returned invalid JSON") from None
+        if not isinstance(data, dict) or not isinstance(data.get("data"), dict):
+            raise ControllerError("Voyager delete returned an invalid task")
+        task = data["data"]
+        positive_integer(task.get("id"), "returned delete task ID")
+        if not isinstance(task.get("status"), str) or not task["status"]:
+            raise ControllerError("Voyager delete returned an invalid task status")
+        return {"id": task["id"], "status": task["status"]}
+
     def get_disks(self, server_id):
         path = f"/servers/{server_id}/disks"
         request = urllib.request.Request(
@@ -143,8 +166,13 @@ class VoyagerClient:
             raise ControllerError(f"Voyager {path}: invalid list response")
         if "meta" in data:
             meta = data["meta"]
-            if (not isinstance(meta, dict) or meta.get("current_page") != 1
-                    or meta.get("last_page") != 1):
+            if (not isinstance(meta, dict) or type(meta.get("current_page")) is not int
+                    or meta["current_page"] != 1 or type(meta.get("last_page")) is not int
+                    or meta["last_page"] != 1):
+                raise ControllerError(f"Voyager {path}: unsupported disk pagination")
+        if "links" in data:
+            links = data["links"]
+            if not isinstance(links, dict) or links.get("next") is not None:
                 raise ControllerError(f"Voyager {path}: unsupported disk pagination")
         return data["data"]
 
@@ -245,57 +273,96 @@ def matching_servers(request, client):
     return [server for server in servers if server["name"].lower() == request["hostname"]]
 
 
-def create(request, client, inventory):
-    # Reserve before any POST. A crash or uncertain response must never be retried automatically.
+def create(request, client):
     preflight(request, client)
     keys = client.list_all(f'/projects/{request["project_id"]}/ssh_keys')
     for key in request["ssh_key_ids"]:
         find(keys, key, "project SSH key")
     if matching_servers(request, client):
         raise ControllerError("a server with this hostname already exists; inspect it before proceeding")
-    inventory.reserve(request)
     try:
         server_id = client.create_server(request)
-        inventory.record_server(request, server_id)
-    except ControllerError as error:
+    except (ControllerError, KeyboardInterrupt) as error:
         raise ControllerError(
-            f"{error}. Creation outcome is uncertain; do not retry. "
-            "Reconcile inventory and inspect Voyager"
-        ) from None
-    except (InventoryError, OSError, sqlite3.Error):
-        raise ControllerError(
-            "could not record creation result. Creation outcome is uncertain; do not retry. "
-            "Reconcile inventory and inspect Voyager"
+            f"Create failed or was interrupted ({error}). Creation outcome is uncertain; do not retry. "
+            "Inspect Voyager and resolve the outcome before another create"
         ) from None
     return server_id
 
 
-def reconcile(request, client, inventory):
-    state = inventory.get(request)
+def inspect(request, client):
     matches = matching_servers(request, client)
-    candidates = [{"id": server["id"], "status": server.get("status"),
-                   "is_processing": server.get("is_processing")} for server in matches]
-    if state["server_id"] is None:
-        return {"phase": state["phase"], "candidates": candidates,
-                "message": "Creation outcome uncertain; inspect provider inventory manually. No automatic adoption or retry."}
-    if len(matches) != 1 or matches[0]["id"] != state["server_id"]:
-        raise ControllerError("recorded server does not match project inventory uniquely; inspect manually")
-    disks = client.get_disks(state["server_id"])
-    ids = {}
-    for name in request["disks"]:
-        found = [disk for disk in disks if isinstance(disk, dict)
-                 and disk.get("name") == name and disk.get("is_primary") is False]
-        if len(found) != 1 or type(found[0].get("id")) is not int or found[0]["id"] <= 0:
-            raise ControllerError(f"{name} disk not uniquely identifiable; inspect manually")
-        ids[name] = found[0]["id"]
-    if len(set(ids.values())) != len(ids):
-        raise ControllerError("disk IDs are not unique; inspect manually")
-    if state["disk_ids"] is not None and state["disk_ids"] != ids:
-        raise ControllerError("disk identities changed; inspect manually")
-    inventory.record_disks(request, ids)
-    return {"phase": state["phase"], "server_id": state["server_id"],
-            "server": candidates[0], "disk_ids": ids,
-            "message": "IDs recorded; disk size, guest mapping and readiness are not verified."}
+    servers = []
+    warnings = []
+    for server in matches:
+        disks = client.get_disks(server["id"])
+        if any(not isinstance(disk, dict) or type(disk.get("id")) is not int
+               or disk["id"] <= 0 or not isinstance(disk.get("name"), str)
+               or type(disk.get("is_primary")) is not bool for disk in disks):
+            raise ControllerError("Voyager returned invalid disk inventory")
+        if len({disk["id"] for disk in disks}) != len(disks):
+            raise ControllerError("Voyager returned duplicate disk IDs")
+        if not isinstance(server.get("status"), str) or type(server.get("is_processing")) is not bool:
+            warnings.append(f"Server {server['id']} status or processing information is missing or invalid.")
+        if not disks:
+            warnings.append(f"Server {server['id']} has no disks in the returned inventory.")
+        elif any(type(disk.get("size")) is not int for disk in disks):
+            warnings.append(f"Server {server['id']} has missing or invalid disk sizes.")
+        servers.append({
+            "id": server["id"], "name": server["name"],
+            "status": server.get("status"), "is_processing": server.get("is_processing"),
+            "progress": server.get("progress"), "ip_addresses": server.get("ip_addresses"),
+            "disks": [
+                {"id": disk["id"], "name": disk["name"],
+                 "is_primary": disk["is_primary"], "size": disk.get("size")}
+                for disk in disks
+            ],
+        })
+    return {
+        "project_id": request["project_id"], "hostname": request["hostname"],
+        "servers": servers, "warnings": warnings,
+        "message": "Provider inventory is not proof of guest readiness or disk mapping.",
+    }
+
+
+def delete(request, client, server_id):
+    inspection = inspect(request, client)
+    servers = inspection["servers"]
+    if len(servers) != 1 or servers[0]["id"] != server_id:
+        raise ControllerError("server ID and hostname do not identify one matching project server; inspect manually")
+    if inspection["warnings"]:
+        raise ControllerError("server or disk inventory is incomplete; inspect manually before deletion")
+    print(json.dumps({"project_id": request["project_id"], "target": servers[0],
+                      "warning": "Deleting this server may delete its disks and data."}, indent=2),
+          flush=True)
+    try:
+        confirmation = input(f"Type DELETE {server_id} to confirm: ")
+    except (EOFError, KeyboardInterrupt):
+        raise ControllerError("deletion not confirmed; no delete request sent") from None
+    if confirmation != f"DELETE {server_id}":
+        raise ControllerError("deletion not confirmed; no delete request sent")
+    if inspect(request, client)["servers"] != servers:
+        raise ControllerError("server or disk inventory changed; no delete request sent")
+    try:
+        task = client.delete_server(server_id)
+    except (ControllerError, KeyboardInterrupt) as error:
+        raise ControllerError(
+            f"Delete failed or was interrupted ({error}). Deletion outcome is uncertain; do not retry. "
+            "Inspect Voyager and resolve the outcome before another delete or create"
+        ) from None
+    print(json.dumps({"delete_task": task}, indent=2), flush=True)
+    try:
+        matches = matching_servers(request, client)
+    except ControllerError as error:
+        raise ControllerError(
+            f"Delete task {task['id']} was submitted, but inventory inspection failed: {error}. "
+            "Deletion is unverified; inspect Voyager before another delete or create"
+        ) from None
+    remaining = [server["id"] for server in matches]
+    raise ControllerError(
+        f"Delete task {task['id']} was submitted; matching server IDs now visible: {remaining}. "
+        "Deletion and billing cessation are unverified; inspect Voyager before another delete or create"
+    )
 
 
 def read_token(env_file=None):
@@ -327,43 +394,46 @@ def read_token(env_file=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("validate", "preflight", "create", "status", "reconcile"))
+    parser.add_argument("command", choices=("validate", "preflight", "create", "status", "delete"))
     parser.add_argument("request", type=Path, help="path to a non-secret JSON request")
-    parser.add_argument("--inventory", type=Path, help="canonical operator inventory database")
     parser.add_argument("--authorize-create", action="store_true", help="authorize one billable create")
+    parser.add_argument("--authorize-delete", action="store_true", help="authorize one destructive delete")
+    parser.add_argument("--server-id", type=int, help="exact Voyager server ID to delete")
     parser.add_argument("--env-file", type=Path, help="read Voyager API token from a local env file")
     args = parser.parse_args(argv)
     try:
         with args.request.open(encoding="utf-8") as file:
             request = validate_request(json.load(file))
-        if args.command in ("create", "status", "reconcile") and args.inventory is None:
-            raise ControllerError("--inventory is required")
         if args.authorize_create and args.command != "create":
             raise ControllerError("--authorize-create is only valid for create")
         if args.command == "create" and not args.authorize_create:
             raise ControllerError("create requires --authorize-create")
-        if args.env_file is not None and args.command not in ("preflight", "create", "reconcile"):
-            raise ControllerError("--env-file is only valid for preflight, create or reconcile")
+        if args.authorize_delete and args.command != "delete":
+            raise ControllerError("--authorize-delete is only valid for delete")
+        if args.server_id is not None and args.command != "delete":
+            raise ControllerError("--server-id is only valid for delete")
+        if args.command == "delete":
+            if not args.authorize_delete:
+                raise ControllerError("delete requires --authorize-delete")
+            positive_integer(args.server_id, "server ID")
+        if args.env_file is not None and args.command == "validate":
+            raise ControllerError("--env-file is not used by validate")
         if args.command == "preflight":
             preflight(request, VoyagerClient(read_token(args.env_file)))
             print("Catalog preflight passed. No resources were created.")
             print("SSH keys, quotas, pricing, connectivity and provisioning are not verified.")
         elif args.command == "validate":
             print("Request is valid. No resources were created.")
+        elif args.command == "create":
+            server_id = create(request, VoyagerClient(read_token(args.env_file)))
+            print(json.dumps({"server_id": server_id,
+                              "message": "Create accepted; inspect Voyager. Guest setup is not implemented."},
+                             indent=2))
+        elif args.command == "status":
+            print(json.dumps(inspect(request, VoyagerClient(read_token(args.env_file))), indent=2))
         else:
-            inventory = Inventory(args.inventory, create=args.command == "create")
-            try:
-                if args.command == "status":
-                    result = inventory.get(request)
-                elif args.command == "create":
-                    result = {"server_id": create(request, VoyagerClient(read_token(args.env_file)), inventory),
-                              "message": "Create accepted; run reconcile. Guest setup is not implemented."}
-                else:
-                    result = reconcile(request, VoyagerClient(read_token(args.env_file)), inventory)
-                print(json.dumps(result, indent=2))
-            finally:
-                inventory.close()
-    except (ControllerError, InventoryError, OSError, ValueError, EOFError, sqlite3.Error) as error:
+            delete(request, VoyagerClient(read_token(args.env_file)), args.server_id)
+    except (ControllerError, OSError, ValueError, EOFError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1
     return 0

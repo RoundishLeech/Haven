@@ -1,42 +1,43 @@
 # Pilot controller
 
-This Python 3 standard-library CLI validates a version 1 non-secret request and performs Voyager catalog preflight. It also contains an **experimental, billable** Voyager create operation and a local SQLite inventory. The create and recovery paths have not been verified against the live API. The controller does not configure a guest or DNS, initialize disks, verify disk persistence or device mapping, or implement deletion.
+This Python 3 standard-library CLI validates a non-secret request and uses Voyager to inspect, create and delete a pilot VM. It does not use a local controller inventory. The create path was previously exercised live; the stateless workflow and deletion have not been verified against the live API. The controller does not configure the guest or DNS, initialize disks, or verify guest disk mapping or persistence.
 
-Copy `example-request.json` to a secure operator machine and replace its placeholder project and SSH key IDs and hostname. The plan, location, image and disk offer IDs are examples, not permanent defaults. Never put credentials or other secrets in the request.
+The pilot disks are unencrypted: **use disposable test data only**. A VM may incur charges, and deleting it may delete its disks and data. Before creating or deleting anything, check pricing, quotas, firewall and network exposure, and the intended SSH key.
+
+## Configuration and preflight
+
+Keep the existing non-secret request JSON, or copy `example-request.json` to a secure operator machine and replace its placeholder project and SSH key IDs and hostname. The plan, location, image and disk offer IDs are examples, not permanent defaults. Never put credentials or other secrets in the request.
+
+Copy `.env.template` to `.env` and add the token as an unquoted value on the `VOYAGER_API_TOKEN=` line. The file is read only when explicitly supplied with `--env-file .env`; without it, the CLI prompts for a token using hidden input. The file supports blank lines, comments starting with `#`, and exactly one `VOYAGER_API_TOKEN` entry. It does not expand variables or support quoted values. Missing or invalid files cause an error rather than falling back to a prompt. `.env` is ignored by Git, but that does not protect an already tracked file, backups, or other copies. Store it with restricted access and never commit or share it. The token is stored in plaintext.
 
 ```sh
 python3 controller/haven.py validate request.json
-python3 controller/haven.py preflight request.json
-```
-
-Preflight prompts for a Voyager bearer token without echoing it and sends GET requests to the fixed Voyager HTTPS origin. It checks project access, plan, visible location, Debian 13 image compatibility and additional-disk offers, including a reported disk-count limit and any enabled offer size limit. Catalog availability does not guarantee provisioning. An HTTP 403 is an authorization failure, not an empty catalog.
-
-To avoid repeated prompts, copy `.env.template` to `.env` and add the token as an unquoted value on the `VOYAGER_API_TOKEN=` line. The file is read only when explicitly supplied:
-
-```sh
 python3 controller/haven.py preflight request.json --env-file .env
 ```
 
-The same option works for `create` and `reconcile`; without it, the hidden prompt remains the default. The file supports blank lines, comments starting with `#`, and exactly one `VOYAGER_API_TOKEN` entry. It does not expand variables or support quoted values. Missing or invalid files cause an error rather than falling back to a prompt. `.env` files are ignored by Git, but that does not protect an already tracked file, backups, or other copies. Store the file with access restricted to the operator, outside the repository if preferred; never commit or share it. The token is stored in plaintext, so use the prompt if that is unsuitable.
+Preflight checks project access, plan, visible location, Debian 13 image compatibility and additional-disk offers. Catalog availability does not guarantee provisioning. An HTTP 403 is an authorization failure, not an empty catalog. Credentials are sent to the fixed Voyager HTTPS origin; redirects are not followed.
 
-## Creation and inventory
-
-Use only a trusted, access-restricted operator machine and directory. The inventory stores the non-secret request and provider resource IDs, not the token. Treat the inventory and request as sensitive operational data. The pilot disks are unencrypted: use test data only.
-
-Before any create, independently confirm pricing, stopped-resource billing, quotas, firewall and network exposure, and the intended SSH public key. The creation request uses provider networking and initial-state defaults, which have not been verified. A server may start and incur charges. The operation has not been tested live; review the request and provider behavior before use.
-
-All operators must use the **same authoritative inventory** and coordinate externally: do not use separate copies, manually create the same hostname, or run multiple independent controllers. SQLite enforces unique project/hostname reservations only within that database. A stale copy or external creation can lead to duplicates. Use a local filesystem with reliable SQLite locking and durable writes; don't use an unverified network filesystem. When moving the inventory to another operator session, ensure no runner is active and transfer the complete, current database securely.
-
-The explicit authorization flag allows one creation attempt:
+## Inspect and create
 
 ```sh
-python3 controller/haven.py create request.json --inventory /secure/path/inventory.sqlite --authorize-create
-python3 controller/haven.py status request.json --inventory /secure/path/inventory.sqlite
-python3 controller/haven.py reconcile request.json --inventory /secure/path/inventory.sqlite
+python3 controller/haven.py status request.json --env-file .env
+python3 controller/haven.py create request.json --env-file .env --authorize-create
 ```
 
-Create validates the request and catalog, checks project SSH key IDs and existing server names, then commits creation intent before sending one POST. Repeating create for a recorded project and hostname is refused, even if the request changed. The inventory must be preserved; deleting or replacing it defeats this protection. The request file must match the recorded request to inspect or reconcile it.
+Status queries Voyager for matching servers in the configured project and their disks. It reports all matches and warns about incomplete details. Server status does not establish guest readiness; disk IDs do not establish guest device mapping. Create checks the catalog, project SSH keys and project server inventory and refuses a matching hostname before sending one billable POST. It prints the returned server ID; acceptance does not mean guest setup succeeded.
 
-If creation times out, returns an error, the process is interrupted, or recording the response fails, **do not retry**. `status` shows the recorded phase; `reconcile` lists matching provider server IDs for manual investigation. A pending intent can also mean the POST was never sent. Neither absence nor a matching hostname proves the outcome: check provider tasks and inventory and consult Voyager if needed. Automatic adoption, clearing an uncertain intent and retrying are not implemented. Do not remove the inventory or create a new one as a workaround.
+**Coordinate operators manually:** an inventory check is not a lock, and two independent runs can create duplicates. The script does not retain previous requests or their outcomes. After a timeout, interruption, error or unclear result, do not retry create or delete. Inspect Voyager's inventory and tasks, resolve the outcome manually and confirm it is safe before acting again. An absent server is not proof that an interrupted request will not complete later; contact Voyager if necessary.
 
-When a server ID was recorded, `reconcile` checks project server inventory and records uniquely named additional disk IDs. It refuses ambiguous or changed identities. A recorded ID is not proof of disk size, readiness, persistence or a stable guest device mapping. This command never formats, attaches, changes or deletes disks. DNS and guest setup are not implemented.
+The prior SQLite inventory is no longer used. Retain any historical inventory separately; do not delete or edit it to bypass the older controller's guard.
+
+## Teardown
+
+Inspect the matching project and hostname first. Select the exact server ID shown by Voyager:
+
+```sh
+python3 controller/haven.py delete request.json --env-file .env --server-id 123 --authorize-delete
+```
+
+The CLI checks for one matching server and complete disk details, displays the project, server and disks, and asks the operator to type `DELETE 123`. It rechecks the inventory before sending one DELETE. It reports the returned task and a subsequent inventory observation, but **does not establish that deletion completed or billing stopped**. The command exits nonzero while that outcome is unverified. Inspect Voyager and resolve the outcome before another delete or create. Do not retry an uncertain operation merely because the server is absent from one listing.
+
+DNS and other external resources are not removed by this command. Identify and explicitly clean up only resources belonging to this deployment, and verify cleanup and billing with the relevant providers. Preserve anything needed for the separate reboot, persistence and independent backup/restore demonstrations.
