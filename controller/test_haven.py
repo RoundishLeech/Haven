@@ -204,9 +204,12 @@ class PreflightTests(unittest.TestCase):
         client = haven.VoyagerClient("test-token")
         response = io.BytesIO(b'{"data":{"id":42}}')
         response.status = 201
-        user_data = haven.first_boot_user_data()
+        user_data = haven.first_boot_user_data(REQUEST)
+        request = copy.deepcopy(REQUEST)
+        request["disks"] = {"sacred": request["disks"]["sacred"],
+                            "bootstrap": request["disks"]["bootstrap"]}
         with patch.object(client.opener, "open", return_value=response) as send:
-            self.assertEqual(client.create_server(REQUEST, user_data), 42)
+            self.assertEqual(client.create_server(request, user_data), 42)
         http_request = send.call_args.args[0]
         self.assertEqual(http_request.get_method(), "POST")
         self.assertEqual(json.loads(http_request.data), {
@@ -219,17 +222,17 @@ class PreflightTests(unittest.TestCase):
             ],
         })
 
-    def test_user_data_installs_and_runs_guest_probe_without_credentials(self):
-        user_data = haven.first_boot_user_data()
+    def test_user_data_installs_and_runs_guest_storage_without_credentials(self):
+        user_data = haven.first_boot_user_data(REQUEST)
         self.assertTrue(user_data.startswith("#cloud-config\n"))
         config = json.loads(user_data.removeprefix("#cloud-config\n"))
-        script = (Path(__file__).parent.parent / "guest" / "first-boot-probe.sh").read_text()
+        script = (Path(__file__).parent.parent / "guest" / "init-storage.py").read_text()
         self.assertEqual(config["write_files"], [{
-            "path": "/usr/local/lib/haven/first-boot-probe.sh",
+            "path": "/usr/local/lib/haven/init-storage.py",
             "permissions": "0755", "content": script,
         }])
         self.assertEqual(config["runcmd"], [
-            ["/bin/sh", "-eu", "/usr/local/lib/haven/first-boot-probe.sh"]
+            ["/usr/bin/python3", "/usr/local/lib/haven/init-storage.py", "50", "20"]
         ])
         self.assertNotIn("VOYAGER_API_TOKEN", user_data)
 
@@ -302,7 +305,7 @@ class LifecycleTests(unittest.TestCase):
     def test_create_and_inspect(self):
         self.assertEqual(haven.create(REQUEST, self.client), 42)
         self.assertEqual(self.client.calls, 1)
-        self.assertEqual(self.client.user_data, haven.first_boot_user_data())
+        self.assertEqual(self.client.user_data, haven.first_boot_user_data(REQUEST))
         self.assertEqual(haven.inspect(REQUEST, self.client)["servers"], [])
         self.set_server()
         server = haven.inspect(REQUEST, self.client)["servers"][0]

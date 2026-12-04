@@ -58,21 +58,23 @@ def validate_request(value):
     return value
 
 
-def first_boot_user_data():
-    script_path = Path(__file__).resolve().parent.parent / "guest" / "first-boot-probe.sh"
+def first_boot_user_data(request):
+    script_path = Path(__file__).resolve().parent.parent / "guest" / "init-storage.py"
     try:
         script = script_path.read_text(encoding="utf-8")
     except (OSError, UnicodeError):
-        raise ControllerError("could not read guest first-boot probe; no create request sent") from None
-    if not script.startswith("#!/bin/sh\n"):
-        raise ControllerError("invalid guest first-boot probe; no create request sent")
+        raise ControllerError("could not read guest storage script; no create request sent") from None
+    if not script.startswith("#!/usr/bin/env python3\n"):
+        raise ControllerError("invalid guest storage script; no create request sent")
     config = {
         "write_files": [{
-            "path": "/usr/local/lib/haven/first-boot-probe.sh",
+            "path": "/usr/local/lib/haven/init-storage.py",
             "permissions": "0755",
             "content": script,
         }],
-        "runcmd": [["/bin/sh", "-eu", "/usr/local/lib/haven/first-boot-probe.sh"]],
+        "runcmd": [["/usr/bin/python3", "/usr/local/lib/haven/init-storage.py",
+                    str(request["disks"]["bootstrap"]["size_gib"]),
+                    str(request["disks"]["sacred"]["size_gib"])]],
     }
     return "#cloud-config\n" + json.dumps(config, ensure_ascii=True) + "\n"
 
@@ -115,8 +117,9 @@ class VoyagerClient:
             "ssh_keys": request["ssh_key_ids"],
             "user_data": user_data,
             "additional_disks": [
-                {"name": name, "size": disk["size_gib"], "offer_id": disk["offer_id"]}
-                for name, disk in request["disks"].items()
+                {"name": name, "size": request["disks"][name]["size_gib"],
+                 "offer_id": request["disks"][name]["offer_id"]}
+                for name in ("bootstrap", "sacred")
             ],
         }
         http_request = urllib.request.Request(
@@ -294,7 +297,7 @@ def matching_servers(request, client):
 
 
 def create(request, client):
-    user_data = first_boot_user_data()
+    user_data = first_boot_user_data(request)
     preflight(request, client)
     keys = client.list_all(f'/projects/{request["project_id"]}/ssh_keys')
     for key in request["ssh_key_ids"]:
@@ -448,7 +451,8 @@ def main(argv=None):
         elif args.command == "create":
             server_id = create(request, VoyagerClient(read_token(args.env_file)))
             print(json.dumps({"server_id": server_id,
-                              "message": "Create accepted; inspect Voyager. Guest setup is not implemented."},
+                              "message": "Create accepted; guest storage initialization runs at first boot. "
+                                         "Inspect Voyager and guest logs; readiness is not verified."},
                              indent=2))
         elif args.command == "status":
             print(json.dumps(inspect(request, VoyagerClient(read_token(args.env_file))), indent=2))
