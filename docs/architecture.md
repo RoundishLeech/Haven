@@ -54,6 +54,36 @@ The sign-up site is outside the Haven and provides configuration to provisioning
 - **Bootstrap disk:** An unencrypted disk holds the minimum state needed to start ingress, authentication, and the unlock interface while user data is locked. It is sensitive even without user documents: identity databases and sessions, TLS keys, service credentials, configuration, logs, images and writable layers may reside there.
 - **User data disks:** Separate encrypted disks hold user data and application persistence. Storage-dependent applications must not start or write to fallback paths until the correct disks are unlocked and mounted. LUKS2/dm-crypt is a candidate, not a selected implementation.
 
+## Container storage and service layout
+
+Guest application and infrastructure services are deployed as containers. Docker is the selected runtime for the pilot; the host OS still supplies the runtime, mount management and other essential host tooling. The pilot uses unencrypted bootstrap and user disks and is limited to disposable test data. Encrypting the user disk and unlocking it are later goals, not pilot capabilities.
+
+The design separates services by when their storage is available:
+
+```text
+/srv/haven/
+├── bootstrap/                    Unencrypted bootstrap disk
+│   ├── runtime/
+│   │   ├── docker/               Docker data-root
+│   │   └── containerd/           containerd image/snapshot storage
+│   ├── config/                   Bootstrap stack and non-secret configuration
+│   ├── secrets/                  Bootstrap service credentials and TLS keys
+│   └── state/                    Bootstrap service and identity state
+└── sacred/                       User disk; encrypted in the target design
+    ├── config/                   User stack and non-secret configuration
+    ├── secrets/                  User-service secrets
+    ├── state/                    User-service persistent state
+    └── files/                    User files
+```
+
+This is the agreed layout and startup boundary, not a claim that the directories or services have been implemented. The current pilot initializer mounts the disks at `bootstrap` and `sacred`; it does not deploy Docker or the stacks.
+
+Bootstrap services and their required Compose files, configuration, secrets and persistent state must be available before user-disk unlock. User services can keep their Compose files, configuration, secrets and state on the user disk and start only after it is unlocked and verified. A service's files can be moved between the two layouts as its security or availability needs change, but moving required bootstrap state to the user disk makes that service unavailable until unlock.
+
+Docker and containerd storage belong on the bootstrap disk, configured before the runtime starts or pulls images. Docker `data-root` alone may not relocate containerd image and snapshot storage; configure and verify the paths for the selected runtime. User data must use explicit mounts from the user disk, not default Docker volumes or container writable layers. The bootstrap mount must be verified before starting the runtime, and user mounts before starting dependent services; automatic container restarts must not bypass those checks or write to fallback directories.
+
+Both disks may contain sensitive material: `.env` files, credentials, identity state, TLS keys, logs and container metadata need restricted access and protected backups. Runtime images and caches are distinct from state needed for recovery. Encrypting files only provides at-rest protection if their keys are protected separately; placing the key beside the data does not achieve that separation.
+
 ## Unlock and startup
 
 ```mermaid
