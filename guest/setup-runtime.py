@@ -77,7 +77,7 @@ def setup():
     env["DEBIAN_FRONTEND"] = "noninteractive"
     update_packages(env)
     command("apt-get", "install", "-y", "--no-install-recommends",
-            "-o", "Dpkg::Options::=--force-confold", "docker.io", "containerd", env=env)
+            "-o", "Dpkg::Options::=--force-confold", "docker.io", "docker-cli", "containerd", env=env)
     verify_mount()
     docker_config = json.loads((ETC / "docker/daemon.json").read_text(encoding="utf-8"))
     containerd_config = subprocess.run(

@@ -75,7 +75,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertTrue((self.state / "runtime-ready").exists())
         self.assertLess(self.commands.index(("apt-get", "install", "-y", "--no-install-recommends",
                                              "-o", "Dpkg::Options::=--force-confold",
-                                             "docker.io", "containerd")),
+                                             "docker.io", "docker-cli", "containerd")),
                         self.commands.index(("systemctl", "unmask", "docker.service", "docker.socket",
                                              "containerd.service")))
 
