@@ -226,13 +226,15 @@ class PreflightTests(unittest.TestCase):
         user_data = haven.first_boot_user_data(REQUEST)
         self.assertTrue(user_data.startswith("#cloud-config\n"))
         config = json.loads(user_data.removeprefix("#cloud-config\n"))
-        script = (Path(__file__).parent.parent / "guest" / "init-storage.py").read_text()
-        self.assertEqual(config["write_files"], [{
-            "path": "/usr/local/lib/haven/init-storage.py",
-            "permissions": "0755", "content": script,
-        }])
+        guest = Path(__file__).parent.parent / "guest"
+        self.assertEqual(config["write_files"], [
+            {"path": f"/usr/local/lib/haven/{name}", "permissions": "0755",
+             "content": (guest / name).read_text()}
+            for name in ("init-storage.py", "setup-runtime.py")
+        ])
         self.assertEqual(config["runcmd"], [
-            ["/usr/bin/python3", "/usr/local/lib/haven/init-storage.py", "50", "20"]
+            ["/bin/sh", "-ec", "/usr/bin/python3 /usr/local/lib/haven/init-storage.py 50 20"
+             " && /usr/bin/python3 /usr/local/lib/haven/setup-runtime.py"]
         ])
         self.assertNotIn("VOYAGER_API_TOKEN", user_data)
 

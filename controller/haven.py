@@ -59,22 +59,25 @@ def validate_request(value):
 
 
 def first_boot_user_data(request):
-    script_path = Path(__file__).resolve().parent.parent / "guest" / "init-storage.py"
+    guest = Path(__file__).resolve().parent.parent / "guest"
     try:
-        script = script_path.read_text(encoding="utf-8")
+        scripts = {name: (guest / name).read_text(encoding="utf-8")
+                   for name in ("init-storage.py", "setup-runtime.py")}
     except (OSError, UnicodeError):
-        raise ControllerError("could not read guest storage script; no create request sent") from None
-    if not script.startswith("#!/usr/bin/env python3\n"):
-        raise ControllerError("invalid guest storage script; no create request sent")
+        raise ControllerError("could not read guest provisioning scripts; no create request sent") from None
+    if any(not script.startswith("#!/usr/bin/env python3\n") for script in scripts.values()):
+        raise ControllerError("invalid guest provisioning script; no create request sent")
+    bootstrap_size = request["disks"]["bootstrap"]["size_gib"]
+    sacred_size = request["disks"]["sacred"]["size_gib"]
     config = {
         "write_files": [{
-            "path": "/usr/local/lib/haven/init-storage.py",
+            "path": f"/usr/local/lib/haven/{name}",
             "permissions": "0755",
             "content": script,
-        }],
-        "runcmd": [["/usr/bin/python3", "/usr/local/lib/haven/init-storage.py",
-                    str(request["disks"]["bootstrap"]["size_gib"]),
-                    str(request["disks"]["sacred"]["size_gib"])]],
+        } for name, script in scripts.items()],
+        "runcmd": [["/bin/sh", "-ec",
+                    f"/usr/bin/python3 /usr/local/lib/haven/init-storage.py {bootstrap_size} {sacred_size}"
+                    " && /usr/bin/python3 /usr/local/lib/haven/setup-runtime.py"]],
     }
     return "#cloud-config\n" + json.dumps(config, ensure_ascii=True) + "\n"
 
@@ -451,7 +454,7 @@ def main(argv=None):
         elif args.command == "create":
             server_id = create(request, VoyagerClient(read_token(args.env_file)))
             print(json.dumps({"server_id": server_id,
-                              "message": "Create accepted; guest storage initialization runs at first boot. "
+                              "message": "Create accepted; guest storage and runtime setup run at first boot. "
                                          "Inspect Voyager and guest logs; readiness is not verified."},
                              indent=2))
         elif args.command == "status":

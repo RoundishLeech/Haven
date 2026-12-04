@@ -111,6 +111,7 @@ def initialize(sizes):
         actual_uuid = run("findmnt", "--noheadings", "--output", "UUID", "--mountpoint", str(mount))
         if not os.path.ismount(mount) or actual_uuid != expected_uuid:
             raise StorageError(f"{mount} is not mounted from its expected filesystem")
+    (state / "bootstrap.uuid").write_text(uuids[0] + "\n", encoding="ascii")
     (state / "storage-ready").write_text("Both pilot disks initialized and mounted.\n", encoding="utf-8")
     print("Haven storage initialization completed.", flush=True)
 

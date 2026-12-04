@@ -1,6 +1,6 @@
 # Pilot controller
 
-This Python 3 standard-library CLI validates a non-secret request and uses Voyager to inspect, create and delete a pilot VM. It does not use a local controller inventory. Create sends non-secret cloud-init user data to initialize guest disks on first boot. The storage initializer has not been verified against the live API or a Voyager guest. DNS and guest services are not configured.
+This Python 3 standard-library CLI validates a non-secret request and uses Voyager to inspect, create and delete a pilot VM. It does not use a local controller inventory. Create sends non-secret cloud-init user data to initialize guest disks and install the Docker runtime on first boot. Guest storage initialization has been exercised on Voyager; the runtime setup has not. DNS and guest services are not configured.
 
 The pilot disks are unencrypted: **use disposable test data only**. A VM may incur charges, and deleting it may delete its disks and data. Before creating or deleting anything, check pricing, quotas, firewall and network exposure, and the intended SSH key.
 
@@ -39,6 +39,19 @@ sudo grep -F 'Haven storage initialization' /var/log/cloud-init-output.log
 ```
 
 The marker confirms only that initialization reported both mounts, not that guest services or the Haven are ready. If it is absent, inspect `/var/log/cloud-init.log` and `/var/log/cloud-init-output.log`; these may contain sensitive operational information. Do not put credentials in the guest script or user data. The fstab entries use `nofail`; no service-start gate is implemented, so do not write service data to these paths unless the expected filesystems are verified mounted.
+
+After successful disk initialization, `guest/setup-runtime.py` installs Debian's `docker.io` and `containerd` packages using the configured Debian repositories. Package versions are not pinned, and repository access is required. The installer masks daemon startup until their settings and systemd guards are installed. Docker's data-root and containerd's root are placed under `/srv/haven/bootstrap/runtime`. Both services require the bootstrap mount and check its saved filesystem UUID at startup; losing the mount stops the services. A pre-existing runtime or configuration causes setup to stop rather than migrate or overwrite it.
+
+On the guest, check runtime setup with:
+
+```sh
+cat /var/lib/haven/runtime-ready
+systemctl status docker.service containerd.service --no-pager
+docker info --format '{{.DockerRootDir}}'
+containerd config dump | grep '^root = '
+```
+
+The runtime marker is written only after the services start and the configured storage paths are checked. Inspect cloud-init output and `journalctl -u docker -u containerd` if it is missing. This does not install Compose or applications, and no user-disk service-start guard is implemented.
 
 **Coordinate operators manually:** an inventory check is not a lock, and two independent runs can create duplicates. The script does not retain previous requests or their outcomes. After a timeout, interruption, error or unclear result, do not retry create or delete. Inspect Voyager's inventory and tasks, resolve the outcome manually and confirm it is safe before acting again. An absent server is not proof that an interrupted request will not complete later; contact Voyager if necessary.
 
