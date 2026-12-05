@@ -84,6 +84,35 @@ Docker and containerd storage belong on the bootstrap disk, configured before th
 
 Both disks may contain sensitive material: `.env` files, credentials, identity state, TLS keys, logs and container metadata need restricted access and protected backups. Runtime images and caches are distinct from state needed for recovery. Encrypting files only provides at-rest protection if their keys are protected separately; placing the key beside the data does not achieve that separation.
 
+## Pilot networking, naming and first run
+
+The pilot uses a single shared Docker bridge network for NGINX, Authentik, FirstRun and application containers. Only NGINX publishes host ports. Containers on the shared network can communicate directly, including with databases; this is not a database isolation boundary. NGINX uses Docker's network DNS for service names and dynamic upstream resolution so an unavailable application does not prevent unrelated routes from starting. Protected routes must fail closed if authentication is unavailable. These services and protections are design decisions, not implemented behavior.
+
+The operator controls `hvn.nz` in Azure DNS. The operator-side controller is responsible for coordinating DNS updates through Azure's API using narrowly scoped credentials supplied locally; Azure credentials are not placed in guest user-data. The controller's Voyager status already exposes VM IP addresses to the operator. Azure DNS configuration and credentials are intended to be supplied through the controller's local `.env`, but Azure support and its credential format are not implemented. Publish only addresses whose connectivity and security are verified.
+
+```text
+Operator controller                 New Haven VM
+  |                                     |
+  |-- Voyager: create VM and disks ---->|
+  |-- Azure: temporary DNS record       |-- guest starts NGINX and FirstRun
+  |-- coordinate Let's Encrypt -------> |-- guest keeps TLS private key
+  |                                     |
+  User -- HTTPS on temporary hostname -> NGINX -> FirstRun
+  User -- one-time claim code --------> FirstRun
+  User -- selects Haven name ---------> FirstRun
+  |                                     |
+  |<-- secure hostname handoff ---------|
+  |-- Azure: final DNS records          |
+  |-- coordinate certificate ---------> |-- NGINX serves final hostnames
+  |                                     |-- FirstRun completes and is disabled
+```
+
+An operator-assigned temporary `hvn.nz` hostname provides trusted HTTPS before the user selects the final Haven name. Access to FirstRun requires a one-time claim code delivered securely outside the VM. FirstRun collects the initial owner and instance details, accepts the Haven name, and handles first-provisioning secret generation and secure storage. It is a guest container, not the public sign-up or commerce site. It runs only for initial provisioning and must be disabled after successful completion. The temporary hostname and claim flow must not permit an unauthenticated party to claim an instance.
+
+For a selected Haven name `havenname`, the final base hostname is `havenname.hvn.nz`. Applications can have dedicated hostnames such as `auth.havenname.hvn.nz` and `files.havenname.hvn.nz`; initial TLS coverage includes the base hostname and those two names as certificate subject alternative names. Further applications may require their own hostnames and corresponding DNS and certificate coverage.
+
+Let's Encrypt supplies certificates. Initial provisioning must make HTTP port 80 available for the selected HTTP challenge, using NGINX or a temporary web server, and provide HTTPS for FirstRun. The operator-side controller coordinates the secure handoff, final Azure DNS records and certificate issuance; the TLS private key is generated and retained on the guest, not delivered to the controller. Certificate renewal and NGINX reload are required. The exact secure handoff, challenge orchestration and key access controls are not yet implemented; no credentials, claim codes or private keys belong in provisioning metadata, source control or logs.
+
 ## Unlock and startup
 
 ```mermaid
