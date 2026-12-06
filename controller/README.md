@@ -10,6 +10,8 @@ Keep the existing non-secret request JSON, or copy `example-request.json` to a s
 
 The optional non-secret `acme_email` field defaults to `hosting@hvn.nz` and is included in guest first-boot configuration. Certificate issuance is not implemented yet.
 
+Fresh first boots record the sacred disk UUID and provide a mount-verification command for future user-data services. Those services and their startup guards are not implemented yet; recording the UUID alone does not protect writes.
+
 Copy `.env.template` to `.env` and enter the Voyager token and Azure tenant ID, subscription ID, resource group, client ID and client secret as unquoted values. Use a dedicated Azure service principal with permissions limited to the `hvn.nz` DNS zone. The file is read only when explicitly supplied with `--env-file .env`; read-only commands without it prompt for the Voyager token. Create requires the file and all Azure values. The file supports blank lines, comments starting with `#`, and one entry per supported key. It does not expand variables or support quoted values. Missing or invalid files cause an error rather than falling back to a prompt. `.env` is ignored by Git, but that does not protect an already tracked file, backups, or other copies. Store it with restricted access and never commit or share it. Credentials are stored in plaintext.
 
 ```sh

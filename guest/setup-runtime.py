@@ -12,7 +12,9 @@ import uuid
 from pathlib import Path
 
 BOOTSTRAP = Path("/srv/haven/bootstrap")
+SACRED = Path("/srv/haven/sacred")
 EXPECTED_UUID = Path("/var/lib/haven/bootstrap.uuid")
+SACRED_UUID = Path("/var/lib/haven/sacred.uuid")
 STATE_DIR = Path("/var/lib/haven")
 ETC = Path("/etc")
 
@@ -21,14 +23,24 @@ def command(*args, env=None):
     subprocess.run(args, check=True, env=env)
 
 
-def verify_mount():
-    expected = str(uuid.UUID(EXPECTED_UUID.read_text(encoding="ascii").strip()))
+def verify_disk(mount, expected_uuid, role):
+    expected = str(uuid.UUID(expected_uuid.read_text(encoding="ascii").strip()))
+    if not os.path.ismount(mount):
+        raise RuntimeError(f"{role} disk is missing or has the wrong UUID")
     actual = subprocess.run(
-        ["findmnt", "--noheadings", "--output", "UUID", "--mountpoint", str(BOOTSTRAP)],
+        ["findmnt", "--noheadings", "--output", "UUID", "--mountpoint", str(mount)],
         check=True, capture_output=True, text=True,
     ).stdout.strip()
-    if not os.path.ismount(BOOTSTRAP) or actual != expected:
-        raise RuntimeError("bootstrap disk is missing or has the wrong UUID")
+    if actual != expected:
+        raise RuntimeError(f"{role} disk is missing or has the wrong UUID")
+
+
+def verify_mount():
+    verify_disk(BOOTSTRAP, EXPECTED_UUID, "bootstrap")
+
+
+def verify_sacred_mount():
+    verify_disk(SACRED, SACRED_UUID, "sacred")
 
 
 def update_packages(env):
@@ -106,6 +118,8 @@ if __name__ == "__main__":
     try:
         if sys.argv[1:] == ["--verify-mount"]:
             verify_mount()
+        elif sys.argv[1:] == ["--verify-sacred-mount"]:
+            verify_sacred_mount()
         elif not sys.argv[1:]:
             setup()
         else:

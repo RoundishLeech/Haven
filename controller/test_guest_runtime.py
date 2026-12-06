@@ -21,16 +21,22 @@ class RuntimeTests(unittest.TestCase):
         root = Path(self.tmp.name)
         self.bootstrap = root / "bootstrap"
         self.bootstrap.mkdir()
+        self.sacred = root / "sacred"
+        self.sacred.mkdir()
         self.state = root / "state"
         self.state.mkdir()
         self.etc = root / "etc"
         self.expected = self.state / "bootstrap.uuid"
+        self.sacred_expected = self.state / "sacred.uuid"
         self.uuid = "11111111-1111-4111-8111-111111111111"
         self.expected.write_text(self.uuid)
+        self.sacred_expected.write_text(self.uuid)
         self.commands = []
         for item in (patch.object(runtime, "BOOTSTRAP", self.bootstrap),
                      patch.object(runtime, "STATE_DIR", self.state),
                      patch.object(runtime, "EXPECTED_UUID", self.expected),
+                     patch.object(runtime, "SACRED", self.sacred),
+                     patch.object(runtime, "SACRED_UUID", self.sacred_expected),
                      patch.object(runtime, "ETC", self.etc)):
             item.start()
             self.addCleanup(item.stop)
@@ -42,6 +48,18 @@ class RuntimeTests(unittest.TestCase):
                     patch.object(runtime.subprocess, "run", return_value=SimpleNamespace(stdout=value)):
                 with self.assertRaisesRegex(RuntimeError, "missing or has the wrong UUID"):
                     runtime.verify_mount()
+
+    def test_sacred_guard_requires_expected_mounted_filesystem(self):
+        for mounted, value in ((False, self.uuid), (True, "22222222-2222-4222-8222-222222222222")):
+            with self.subTest(mounted=mounted, value=value), \
+                    patch.object(runtime.os.path, "ismount", return_value=mounted), \
+                    patch.object(runtime.subprocess, "run", return_value=SimpleNamespace(stdout=value)):
+                with self.assertRaisesRegex(RuntimeError, "sacred disk is missing or has the wrong UUID"):
+                    runtime.verify_sacred_mount()
+        with patch.object(runtime.os.path, "ismount", return_value=True), \
+                patch.object(runtime.subprocess, "run", return_value=SimpleNamespace(stdout=self.uuid)) as run:
+            runtime.verify_sacred_mount()
+        self.assertEqual(run.call_args.args[0][-1], str(self.sacred))
 
     def test_setup_fails_before_changes_if_mount_guard_fails(self):
         with patch.object(runtime, "verify_mount", side_effect=RuntimeError("bad mount")), \

@@ -111,6 +111,7 @@ class InitializationTests(unittest.TestCase):
         self.assertEqual([cmd[0] for cmd in self.commands].count("mkfs.ext4"), 2)
         self.assertTrue((self.state / "storage-ready").is_file())
         self.assertIn(self.uuids[0], self.fstab.read_text())
+        self.assertEqual((self.state / "sacred.uuid").read_text().strip(), self.uuids[1])
         with self.assertRaisesRegex(storage.StorageError, "already attempted"):
             storage.initialize([50, 20])
         self.assertEqual([cmd[0] for cmd in self.commands].count("mkfs.ext4"), 2)
