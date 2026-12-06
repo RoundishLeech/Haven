@@ -74,7 +74,8 @@ class ContainerIntegrationTests(unittest.TestCase):
             self.addCleanup(self.cleanup_docker, "rm", "-f", nginx)
             http_port = self.command("docker", "port", nginx, "80/tcp").rsplit(":", 1)[1]
             https_port = self.command("docker", "port", nginx, "443/tcp").rsplit(":", 1)[1]
-            challenge_result = self.command("curl", "--fail", "--silent",
+            setup.wait_for_acme_webroot(webroot, port=int(http_port))
+            challenge_result = self.command("curl", "--fail", "--silent", "--noproxy", "*",
                                             f"http://127.0.0.1:{http_port}/.well-known/acme-challenge/token")
             self.assertEqual(challenge_result, "challenge")
             curl = ["curl", "--silent", "--show-error", "--noproxy", "*",

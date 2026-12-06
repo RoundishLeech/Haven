@@ -34,6 +34,7 @@ class FirstRunSetupTests(unittest.TestCase):
                     patch.object(setup, "SCRIPTS", root / "scripts"), \
                     patch.object(setup, "verify_disks"), patch.object(setup, "install_packages"), \
                     patch.object(setup, "wait_for_clock"), patch.object(setup, "wait_for_dns"), \
+                    patch.object(setup, "wait_for_acme_webroot"), \
                     patch.object(setup, "instance", return_value=("example.hvn.nz", "admin@example.com")), \
                     patch.object(setup.os, "chown"), patch.object(setup, "cleanup_acme"), \
                     patch.object(setup, "certbot") as certbot, \
@@ -54,7 +55,7 @@ class FirstRunSetupTests(unittest.TestCase):
             with patch.object(setup, "BASE", root / "bootstrap"), \
                     patch.object(setup, "STATE", root / "os-state"), \
                     patch.object(setup, "verify_disks"), patch.object(setup, "install_packages"), \
-                    patch.object(setup, "wait_for_clock"), \
+                    patch.object(setup, "wait_for_clock"), patch.object(setup, "wait_for_acme_webroot"), \
                     patch.object(setup, "wait_for_dns", side_effect=RuntimeError("DNS failure")), \
                     patch.object(setup, "instance", return_value=("example.hvn.nz", "admin@example.com")), \
                     patch.object(setup.os, "chown"), patch.object(setup, "run"), \
@@ -70,6 +71,28 @@ class FirstRunSetupTests(unittest.TestCase):
                 patch.object(setup.time, "sleep"):
             with self.assertRaisesRegex(RuntimeError, "clock did not synchronize"):
                 setup.wait_for_clock()
+
+    def test_acme_webroot_waits_until_nginx_serves_expected_content(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            responses = [SimpleNamespace(returncode=7, stdout=""),
+                         SimpleNamespace(returncode=0, stdout="probe-value")]
+            with patch.object(setup.secrets, "token_hex", side_effect=["filename", "probe-value"]), \
+                    patch.object(setup.subprocess, "run", side_effect=responses), \
+                    patch.object(setup.time, "sleep") as sleep:
+                setup.wait_for_acme_webroot(root)
+            sleep.assert_called_once_with(1)
+            self.assertEqual(list((root / ".well-known/acme-challenge").iterdir()), [])
+
+    def test_acme_webroot_timeout_removes_probe_and_fails(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(setup.time, "monotonic", side_effect=[0, 0, 60]), \
+                patch.object(setup.time, "sleep"), \
+                patch.object(setup.subprocess, "run", return_value=SimpleNamespace(returncode=22, stdout="")):
+            root = Path(directory)
+            with self.assertRaisesRegex(RuntimeError, "did not serve the ACME"):
+                setup.wait_for_acme_webroot(root)
+            self.assertEqual(list((root / ".well-known/acme-challenge").iterdir()), [])
 
     def test_dns_waits_for_all_three_names_and_the_local_public_address(self):
         interface = [{"addr_info": [{"family": "inet", "local": "8.8.8.8"}]}]

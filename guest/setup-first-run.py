@@ -127,6 +127,31 @@ def certbot(*args):
                "--logs-dir", str(BASE / "state/certbot-logs"), "--non-interactive")
 
 
+def wait_for_acme_webroot(webroot, port=80, timeout=60):
+    challenge = webroot / ".well-known/acme-challenge"
+    challenge.mkdir(parents=True, mode=0o755, exist_ok=True)
+    challenge.parent.chmod(0o755)
+    challenge.chmod(0o755)
+    probe = challenge / ("haven-readiness-" + secrets.token_hex(16))
+    expected = secrets.token_hex(16)
+    write(probe, expected, 0o644)
+    probe.chmod(0o644)
+    try:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            response = subprocess.run(
+                ["curl", "--fail", "--silent", "--show-error", "--noproxy", "*",
+                 "--max-time", "3", f"http://127.0.0.1:{port}/.well-known/acme-challenge/{probe.name}"],
+                capture_output=True, text=True,
+            )
+            if response.returncode == 0 and response.stdout == expected:
+                return
+            time.sleep(1)
+        raise RuntimeError("NGINX did not serve the ACME challenge webroot within 60 seconds")
+    finally:
+        probe.unlink()
+
+
 def docker_create(name, *args):
     run("docker", "create", "--name", name, "--label", "org.haven.pilot=true",
         "--restart", "no", "--network", NETWORK, *args)
@@ -254,6 +279,7 @@ def setup():
         "--mount", mount(BASE / "config/nginx-http.conf", "/etc/nginx/nginx.conf", True),
         "--mount", mount(BASE / "webroot", "/var/www/acme", True), NGINX)
     try:
+        wait_for_acme_webroot(BASE / "webroot")
         wait_for_dns(hostname)
         certbot("certonly", "--webroot", "-w", str(BASE / "webroot"), "--agree-tos",
                 "--email", email, "-d", hostname, "-d", "auth." + hostname, "-d", "files." + hostname)
