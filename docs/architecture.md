@@ -76,7 +76,7 @@ The design separates services by when their storage is available:
     └── files/                    User files
 ```
 
-This is the agreed layout and startup boundary, not a claim that the directories or services have been implemented. The current pilot initializer mounts the disks at `bootstrap` and `sacred`; it does not deploy Docker or the stacks.
+This is the agreed layout and startup boundary, not a claim that all directories or services have been implemented. The current pilot initializer mounts the disks at `bootstrap` and `sacred` and installs the Docker runtime on the bootstrap disk; it does not deploy the stacks.
 
 Bootstrap services and their required Compose files, configuration, secrets and persistent state must be available before user-disk unlock. User services can keep their Compose files, configuration, secrets and state on the user disk and start only after it is unlocked and verified. A service's files can be moved between the two layouts as its security or availability needs change, but moving required bootstrap state to the user disk makes that service unavailable until unlock.
 
@@ -104,11 +104,17 @@ Operator controller                       New Haven VM
                                               |-- disable FirstRun on completion
 ```
 
-The final Haven name is collected by the controller before creating the VM and passed as non-secret user-data; no temporary hostname or controller-to-FirstRun webhook is required. FirstRun collects owner and instance details and handles first-provisioning secret generation and secure storage, not hostname selection. Access requires a random six-character, time-limited, single-use claim code generated on the guest and displayed on its restricted VM console. The code must not be written to user-data or general logs; claim attempts require rate limiting. FirstRun is a guest container, not the public sign-up or commerce site, and must be disabled after successful completion.
+The final Haven name is collected by the controller before creating the VM and passed as non-secret user-data; no temporary hostname or controller-to-FirstRun webhook is required. FirstRun collects first name, surname, preferred first name, external email and external mobile, and handles first-provisioning secret generation and storage, not hostname selection. The pilot uses disposable test data because its disks are unencrypted.
+
+The pilot claim uses a cryptographically random five-digit, single-use code generated on the guest and displayed only on its restricted VM console, not in user-data or general logs. It expires 15 minutes after the HTTPS UI is ready and locks after five incorrect attempts; expiry and lockout survive restarts and require a fresh deployment. This short code is a temporary workaround, not a substitute for Authentik-based validation in the longer term. FirstRun is a guest container, not the public sign-up or commerce site, and must be disabled after successful completion. These claim protections are design requirements, not implemented behavior.
+
+FirstRun must generate a disposable SSH keypair and a certificate-issuing CA keypair for the owner's future personal certificates. Key purpose, access and delivery still need definition; redundancy and recovery are deferred. Keys must stay out of user-data and logs. These are separate from the ingress ACME and TLS keys.
+
+The requested pilot container versions are `ghcr.io/goauthentik/server:2026.11.0` and NGINX 1.30. Both tags exist upstream, but mutable tags alone do not provide reproducibility: choose and record image digests and compatible dependencies during implementation.
 
 For a selected Haven name `havenname`, the final base hostname is `havenname.hvn.nz`. Applications can have dedicated hostnames such as `auth.havenname.hvn.nz` and `files.havenname.hvn.nz`; initial TLS coverage includes the base hostname and those two names as certificate subject alternative names. Further applications may require their own hostnames and corresponding DNS and certificate coverage.
 
-Let's Encrypt supplies certificates. After the controller creates DNS records for the allocated IP, the guest waits for the expected DNS resolution and performs HTTP-01 validation on port 80 through NGINX or a temporary web server. ACME account and TLS private keys are generated and retained on the guest; neither Azure credentials nor private keys are passed between the guest and controller. FirstRun is exposed only after trusted HTTPS is working. Certificate renewal and NGINX reload are required.
+Let's Encrypt supplies certificates. The controller passes the configurable, non-secret ACME contact (default `hosting@hvn.nz`) to the guest. After the controller creates DNS records for the allocated IP, the guest waits for the expected DNS resolution and performs HTTP-01 validation on port 80 through NGINX or a temporary web server. ACME account and TLS private keys are generated and retained on the guest; neither Azure credentials nor private keys are passed between the guest and controller. FirstRun is exposed only after trusted HTTPS is working. Certificate renewal and NGINX reload are required.
 
 The controller reports DNS configuration and the intended HTTPS URL separately from guest readiness: a created VM or DNS record does not establish successful TLS issuance or FirstRun availability. Guest certificate issuance and FirstRun are not implemented. For the pilot, the operator checks the URL and guest logs; automated guest readiness notification is deferred.
 
