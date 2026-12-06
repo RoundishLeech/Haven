@@ -60,6 +60,8 @@ class RequestTests(unittest.TestCase):
             {"project_id": True},
             {"ssh_key_ids": []},
             {"ssh_key_ids": [1, 1]},
+            {"acme_email": "not-an-email"},
+            {"acme_email": "admin@example.com\nother"},
             {"disks": {"bootstrap": {"size_gib": 0, "offer_id": 1}}},
         ]
         for changes in cases:
@@ -232,12 +234,29 @@ class PreflightTests(unittest.TestCase):
              "content": (guest / name).read_text()}
             for name in ("init-storage.py", "setup-runtime.py")
         ] + [{"path": "/etc/haven/instance.json", "permissions": "0644",
-              "content": json.dumps({"hostname": REQUEST["hostname"]}) + "\n"}])
+              "content": json.dumps({"hostname": REQUEST["hostname"],
+                                     "acme_email": REQUEST["acme_email"]}) + "\n"}])
         self.assertEqual(config["runcmd"], [
             ["/bin/sh", "-ec", "/usr/bin/python3 /usr/local/lib/haven/init-storage.py 50 20"
              " && /usr/bin/python3 /usr/local/lib/haven/setup-runtime.py"]
         ])
         self.assertNotIn("VOYAGER_API_TOKEN", user_data)
+
+    def test_existing_request_without_acme_email_gets_default(self):
+        request = copy.deepcopy(REQUEST)
+        del request["acme_email"]
+        haven.validate_request(request)
+        config = json.loads(haven.first_boot_user_data(request).removeprefix("#cloud-config\n"))
+        instance = json.loads(config["write_files"][-1]["content"])
+        self.assertEqual(instance["acme_email"], "hosting@hvn.nz")
+
+    def test_custom_acme_email_reaches_guest(self):
+        request = copy.deepcopy(REQUEST)
+        request["acme_email"] = "acme@example.com"
+        haven.validate_request(request)
+        config = json.loads(haven.first_boot_user_data(request).removeprefix("#cloud-config\n"))
+        instance = json.loads(config["write_files"][-1]["content"])
+        self.assertEqual(instance["acme_email"], "acme@example.com")
 
     def test_delete_uses_server_endpoint_and_requires_valid_task(self):
         client = haven.VoyagerClient("test-token")

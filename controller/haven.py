@@ -35,7 +35,8 @@ def exact_fields(value, fields, name):
 def validate_request(value):
     fields = ("version", "provider", "hostname", "project_id", "plan_id",
               "location_id", "os_image_version_id", "ssh_key_ids", "disks")
-    exact_fields(value, fields, "request")
+    if not isinstance(value, dict) or set(value) not in (set(fields), set(fields) | {"acme_email"}):
+        raise ControllerError("request must contain the required fields and optional acme_email")
     if type(value["version"]) is not int or value["version"] != 1:
         raise ControllerError("version must be 1")
     if value["provider"] != "voyager":
@@ -45,6 +46,12 @@ def validate_request(value):
     if (not isinstance(hostname, str) or len(hostname) > 253
             or not re.fullmatch(rf"{label}(?:\.{label})+", hostname)):
         raise ControllerError("hostname must be a lowercase ASCII FQDN")
+    email = value.get("acme_email", "hosting@hvn.nz")
+    if (not isinstance(email, str) or len(email) > 254
+            or not re.fullmatch(rf"[A-Za-z0-9.!#$%&'*+/=?^_`{{|}}~-]+@{label}(?:\.{label})+", email, re.IGNORECASE)
+            or email.startswith(".") or ".." in email.split("@")[0]
+            or email.split("@")[0].endswith(".") or len(email.split("@")[0]) > 64):
+        raise ControllerError("acme_email must be a valid ASCII email address")
     for field in ("project_id", "plan_id", "location_id", "os_image_version_id"):
         positive_integer(value[field], field)
     keys = value["ssh_key_ids"]
@@ -81,7 +88,8 @@ def first_boot_user_data(request):
         } for name, script in scripts.items()] + [{
             "path": "/etc/haven/instance.json",
             "permissions": "0644",
-            "content": json.dumps({"hostname": request["hostname"]}) + "\n",
+            "content": json.dumps({"hostname": request["hostname"],
+                                   "acme_email": request.get("acme_email", "hosting@hvn.nz")}) + "\n",
         }],
         "runcmd": [["/bin/sh", "-ec",
                     f"/usr/bin/python3 /usr/local/lib/haven/init-storage.py {bootstrap_size} {sacred_size}"
