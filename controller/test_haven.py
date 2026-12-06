@@ -232,13 +232,17 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(config["write_files"], [
             {"path": f"/usr/local/lib/haven/{name}", "permissions": "0755",
              "content": (guest / name).read_text()}
-            for name in ("init-storage.py", "setup-runtime.py")
-        ] + [{"path": "/etc/haven/instance.json", "permissions": "0644",
+            for name in ("init-storage.py", "setup-runtime.py", "setup-first-run.py", "first-run.py")
+        ] + [{"path": "/etc/systemd/system/haven-first-boot.service", "permissions": "0644",
+              "content": (guest / "haven-first-boot.service").read_text()},
+             {"path": "/etc/haven/instance.json", "permissions": "0644",
               "content": json.dumps({"hostname": REQUEST["hostname"],
                                      "acme_email": REQUEST["acme_email"]}) + "\n"}])
         self.assertEqual(config["runcmd"], [
             ["/bin/sh", "-ec", "/usr/bin/python3 /usr/local/lib/haven/init-storage.py 50 20"
-             " && /usr/bin/python3 /usr/local/lib/haven/setup-runtime.py"]
+             " && /usr/bin/python3 /usr/local/lib/haven/setup-runtime.py"
+             " && /bin/systemctl daemon-reload"
+             " && /bin/systemctl start haven-first-boot.service"]
         ])
         self.assertNotIn("VOYAGER_API_TOKEN", user_data)
 

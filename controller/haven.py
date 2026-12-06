@@ -73,7 +73,9 @@ def first_boot_user_data(request):
     guest = Path(__file__).resolve().parent.parent / "guest"
     try:
         scripts = {name: (guest / name).read_text(encoding="utf-8")
-                   for name in ("init-storage.py", "setup-runtime.py")}
+                   for name in ("init-storage.py", "setup-runtime.py",
+                                "setup-first-run.py", "first-run.py")}
+        first_boot_unit = (guest / "haven-first-boot.service").read_text(encoding="utf-8")
     except (OSError, UnicodeError):
         raise ControllerError("could not read guest provisioning scripts; no create request sent") from None
     if any(not script.startswith("#!/usr/bin/env python3\n") for script in scripts.values()):
@@ -86,6 +88,10 @@ def first_boot_user_data(request):
             "permissions": "0755",
             "content": script,
         } for name, script in scripts.items()] + [{
+            "path": "/etc/systemd/system/haven-first-boot.service",
+            "permissions": "0644",
+            "content": first_boot_unit,
+        }, {
             "path": "/etc/haven/instance.json",
             "permissions": "0644",
             "content": json.dumps({"hostname": request["hostname"],
@@ -93,7 +99,9 @@ def first_boot_user_data(request):
         }],
         "runcmd": [["/bin/sh", "-ec",
                     f"/usr/bin/python3 /usr/local/lib/haven/init-storage.py {bootstrap_size} {sacred_size}"
-                    " && /usr/bin/python3 /usr/local/lib/haven/setup-runtime.py"]],
+                    " && /usr/bin/python3 /usr/local/lib/haven/setup-runtime.py"
+                    " && /bin/systemctl daemon-reload"
+                    " && /bin/systemctl start haven-first-boot.service"]],
     }
     return "#cloud-config\n" + json.dumps(config, ensure_ascii=True) + "\n"
 

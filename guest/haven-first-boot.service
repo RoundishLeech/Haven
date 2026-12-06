@@ -1,0 +1,14 @@
+[Unit]
+Description=Haven pilot first-boot provisioning
+Requires=docker.service
+After=docker.service network-online.target srv-haven-bootstrap.mount srv-haven-sacred.mount
+Wants=network-online.target
+RequiresMountsFor=/srv/haven/bootstrap /srv/haven/sacred
+BindsTo=docker.service srv-haven-bootstrap.mount srv-haven-sacred.mount
+[Service]
+Type=oneshot
+TimeoutStartSec=3600
+ExecStartPre=/usr/bin/python3 /usr/local/lib/haven/setup-runtime.py --verify-mount
+ExecStartPre=/usr/bin/python3 /usr/local/lib/haven/setup-runtime.py --verify-sacred-mount
+ExecStart=/usr/bin/python3 /usr/local/lib/haven/setup-first-run.py
+ExecStopPost=/usr/bin/python3 /usr/local/lib/haven/setup-first-run.py --cleanup-acme

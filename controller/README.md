@@ -1,6 +1,6 @@
 # Pilot controller
 
-This Python 3 standard-library CLI validates a non-secret request and uses Voyager to inspect, create and delete a pilot VM. It does not use a local controller inventory. Create sends non-secret cloud-init user data to initialize guest disks and install the Docker runtime on first boot. Guest storage initialization has been exercised on Voyager; the runtime setup has not. DNS and guest services are not configured.
+This Python 3 standard-library CLI validates a non-secret request and uses Voyager to inspect, create and delete a pilot VM. It does not use a local controller inventory. Create sends non-secret cloud-init user data to initialize the guest disks, install Docker and run the guest First Run Process. The controller also creates Azure DNS records. Only guest storage initialization has been exercised on Voyager; the combined deployment and Azure DNS have not been live-tested.
 
 The pilot disks are unencrypted: **use disposable test data only**. A VM may incur charges, and deleting it may delete its disks and data. Before creating or deleting anything, check pricing, quotas, firewall and network exposure, and the intended SSH key.
 
@@ -8,9 +8,9 @@ The pilot disks are unencrypted: **use disposable test data only**. A VM may inc
 
 Keep the existing non-secret request JSON, or copy `example-request.json` to a secure operator machine and replace its placeholder project and SSH key IDs and hostname. The plan, location, image and disk offer IDs are examples, not permanent defaults. Never put credentials or other secrets in the request.
 
-The optional non-secret `acme_email` field defaults to `hosting@hvn.nz` and is included in guest first-boot configuration. Certificate issuance is not implemented yet.
+The optional non-secret `acme_email` field defaults to `hosting@hvn.nz` and is included in guest first-boot configuration.
 
-Fresh first boots record the sacred disk UUID and provide a mount-verification command for future user-data services. Those services and their startup guards are not implemented yet; recording the UUID alone does not protect writes.
+Fresh first boots record both disk UUIDs. First Run provisioning and its service verify both mounts and are stopped by systemd if either mount or Docker stops.
 
 Copy `.env.template` to `.env` and enter the Voyager token and Azure tenant ID, subscription ID, resource group, client ID and client secret as unquoted values. Use a dedicated Azure service principal with permissions limited to the `hvn.nz` DNS zone. The file is read only when explicitly supplied with `--env-file .env`; read-only commands without it prompt for the Voyager token. Create requires the file and all Azure values. The file supports blank lines, comments starting with `#`, and one entry per supported key. It does not expand variables or support quoted values. Missing or invalid files cause an error rather than falling back to a prompt. `.env` is ignored by Git, but that does not protect an already tracked file, backups, or other copies. Store it with restricted access and never commit or share it. Credentials are stored in plaintext.
 
@@ -46,7 +46,7 @@ findmnt --mountpoint /srv/haven/sacred
 sudo grep -F 'Haven storage initialization' /var/log/cloud-init-output.log
 ```
 
-The marker confirms only that initialization reported both mounts, not that guest services or the Haven are ready. If it is absent, inspect `/var/log/cloud-init.log` and `/var/log/cloud-init-output.log`; these may contain sensitive operational information. Do not put credentials in the guest script or user data. The fstab entries use `nofail`; no service-start gate is implemented, so do not write service data to these paths unless the expected filesystems are verified mounted.
+The marker confirms only that initialization reported both mounts, not that guest services or the Haven are ready. If it is absent, inspect `/var/log/cloud-init.log` and `/var/log/cloud-init-output.log`; these may contain sensitive operational information. Do not put credentials in the guest script or user data. The fstab entries use `nofail`; do not manually write to either disk path without verifying its mount.
 
 After successful disk initialization, `guest/setup-runtime.py` installs Debian's `docker.io`, `docker-cli` and `containerd` packages using the configured Debian repositories. Package versions are not pinned, and repository access is required. The installer masks daemon startup until their settings and systemd guards are installed. Docker's data-root and containerd's root are placed under `/srv/haven/bootstrap/runtime`. Both services require the bootstrap mount and check its saved filesystem UUID at startup; losing the mount stops the services. A pre-existing runtime or configuration causes setup to stop rather than migrate or overwrite it.
 
@@ -61,7 +61,29 @@ docker info --format '{{.DockerRootDir}}'
 containerd config dump | grep '^root = '
 ```
 
-The runtime marker is written only after the services start and the configured storage paths are checked. Inspect cloud-init output and `journalctl -u docker -u containerd` if it is missing. This does not install Compose or applications, and no user-disk service-start guard is implemented.
+The runtime marker is written only after the services start and the configured storage paths are checked. Inspect cloud-init output and `journalctl -u docker -u containerd` if it is missing.
+
+## Guest First Run
+
+The guest requires a synchronized system clock, then waits up to 30 minutes for the base, `auth` and `files` names to resolve to the same public IPv4 assigned to a guest interface. It then uses Let's Encrypt HTTP-01 on port 80 to obtain one trusted certificate for all three names. If Voyager uses a public address not present on a guest interface, this check fails rather than guessing. Allow inbound IPv4 ports 80 and 443 and outbound time synchronization, DNS, HTTPS and package-registry access. Docker-published ports can bypass host firewall rules; verify provider and host firewall behavior before deployment. No IPv6 ports or DNS records are intentionally published.
+
+NGINX, FirstRun, Authentik server/worker and PostgreSQL share one Docker bridge. Only NGINX publishes host ports. This network is **not** an isolation boundary between the containers. The Authentik setup interface and `auth` and `files` routes are not publicly exposed; Authentik configuration and a file application are separate work. The Authentik 2026.11.0, PostgreSQL 16, NGINX 1.30 and Python 3.13 base images are pinned by digest in `guest/setup-first-run.py`. Debian packages and packages installed when building FirstRun are not pinned.
+
+Once Authentik is healthy and the guest has checked trusted HTTPS locally, the VM writes a random five-digit claim code **only to its restricted console**. Access the console promptly: the code expires after 15 minutes, is single-use, and five incorrect submissions permanently lock the claim. Limits persist across reboots. Expiry, lockout or interrupted owner setup requires a fresh deployment. Protect access to the console and do not copy the code into logs or tickets.
+
+Visit the reported `https://<hostname>/` URL only after checking that the browser trusts the certificate and the hostname is correct. Enter **disposable test details only**. FirstRun saves the owner form and generates an unencrypted Ed25519 SSH keypair and a local self-signed X.509 personal CA keypair in `/srv/haven/sacred/first-run`, with root-restricted permissions. These test keys are not delivered via the UI; a privileged guest operator can inspect their files. FirstRun then stops and the base URL shows a completion page. It does not create an Authentik account. No key backup or recovery is provided.
+
+The bootstrap disk holds ACME keys, certificates, Authentik credentials and database state. Both disks are unencrypted. The renewal timer runs twice daily, reloads NGINX after a successful check and reports failures through systemd:
+
+```sh
+sudo systemctl status haven-first-boot.service haven-pilot.service haven-cert-renew.timer --no-pager
+sudo journalctl -u haven-first-boot.service -u haven-pilot.service -u haven-cert-renew.service --no-pager
+sudo docker ps -a --filter label=org.haven.pilot=true
+sudo systemctl start haven-cert-renew.service
+sudo python3 /usr/local/lib/haven/setup-first-run.py --renew-dry-run
+```
+
+The service checks renewal; it does not force issuance when a certificate is not due. The dry run uses Let's Encrypt staging to exercise renewal without replacing the live certificate. A local timer failure is not an external alert. Container crashes after startup require operator inspection. The controller's DNS success and URL are not proof that guest provisioning or HTTPS succeeded. Do not rerun first-boot scripts after a partial failure: inspect the VM, explicitly tear it down, clean up its DNS records, and deploy a fresh disposable VM.
 
 **Coordinate operators manually:** an inventory check is not a lock, and two independent runs can create duplicates. The script does not retain previous requests or their outcomes. After a timeout, interruption, error or unclear result, do not retry create or delete. Inspect Voyager's inventory and tasks, resolve the outcome manually and confirm it is safe before acting again. An absent server is not proof that an interrupted request will not complete later; contact Voyager if necessary.
 
