@@ -16,6 +16,13 @@ spec.loader.exec_module(setup)
 
 
 class FirstRunSetupTests(unittest.TestCase):
+    def test_installs_and_starts_time_sync_before_clock_check(self):
+        with patch.object(setup, "run") as run:
+            setup.install_packages()
+        calls = run.call_args_list
+        self.assertIn("systemd-timesyncd", calls[1].args)
+        self.assertEqual(calls[2].args, ("systemctl", "enable", "--now", "systemd-timesyncd.service"))
+
     def test_setup_writes_services_and_requests_all_names(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

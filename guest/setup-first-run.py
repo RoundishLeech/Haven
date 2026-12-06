@@ -140,7 +140,9 @@ def install_packages():
     env = os.environ.copy()
     env["DEBIAN_FRONTEND"] = "noninteractive"
     run("apt-get", "-o", "APT::Update::Error-Mode=any", "update", env=env)
-    run("apt-get", "install", "-y", "--no-install-recommends", "certbot", "curl", env=env)
+    run("apt-get", "install", "-y", "--no-install-recommends",
+        "certbot", "curl", "systemd-timesyncd", env=env)
+    run("systemctl", "enable", "--now", "systemd-timesyncd.service")
 
 
 def wait_for_clock():
