@@ -88,7 +88,7 @@ Both disks may contain sensitive material: `.env` files, credentials, identity s
 
 The pilot uses a single shared Docker bridge network for NGINX, Authentik, FirstRun and application containers. Only NGINX publishes host ports. Containers on the shared network can communicate directly, including with databases; this is not a database isolation boundary. NGINX uses Docker's network DNS for service names and dynamic upstream resolution so an unavailable application does not prevent unrelated routes from starting. Protected routes must fail closed if authentication is unavailable. These services and protections are design decisions, not implemented behavior.
 
-The operator controls `hvn.nz` in Azure DNS. The operator-side controller is responsible for coordinating DNS updates through Azure's API using narrowly scoped credentials supplied locally; Azure credentials are not placed in guest user-data. The controller's Voyager status already exposes VM IP addresses to the operator. Azure DNS configuration and credentials are intended to be supplied through the controller's local `.env`, but Azure support and its credential format are not implemented. Publish only addresses whose connectivity and security are verified.
+The operator controls `hvn.nz` in Azure DNS. The operator-side controller coordinates DNS updates through Azure's API using narrowly scoped credentials supplied locally; Azure credentials are not placed in guest user-data. The controller's Voyager status exposes VM IP addresses, and its create operation uses local `.env` Azure configuration to create IPv4 records. This Azure integration has not yet been verified against the live account. Publish only address families whose connectivity and security are verified.
 
 ```text
 Operator controller                       New Haven VM
@@ -110,7 +110,7 @@ For a selected Haven name `havenname`, the final base hostname is `havenname.hvn
 
 Let's Encrypt supplies certificates. After the controller creates DNS records for the allocated IP, the guest waits for the expected DNS resolution and performs HTTP-01 validation on port 80 through NGINX or a temporary web server. ACME account and TLS private keys are generated and retained on the guest; neither Azure credentials nor private keys are passed between the guest and controller. FirstRun is exposed only after trusted HTTPS is working. Certificate renewal and NGINX reload are required.
 
-The controller reports DNS configuration and the intended HTTPS URL separately from guest readiness: a created VM or DNS record does not establish successful TLS issuance or FirstRun availability. For the pilot, the operator checks the URL and guest logs; automated guest readiness notification is deferred. These stages are not yet implemented.
+The controller reports DNS configuration and the intended HTTPS URL separately from guest readiness: a created VM or DNS record does not establish successful TLS issuance or FirstRun availability. Guest certificate issuance and FirstRun are not implemented. For the pilot, the operator checks the URL and guest logs; automated guest readiness notification is deferred.
 
 ## Unlock and startup
 

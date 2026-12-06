@@ -1,7 +1,7 @@
 {
   "version": 1,
   "provider": "voyager",
-  "hostname": "haven1.example.com",
+  "hostname": "haven1.hvn.nz",
   "project_id": 1,
   "plan_id": 39,
   "location_id": 1,

@@ -3,14 +3,18 @@
 
 import argparse
 import getpass
+import ipaddress
 import json
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import warnings
 from pathlib import Path
+
+from azure_dns import AzureDNS, AzureError
 
 
 class ControllerError(Exception):
@@ -74,7 +78,11 @@ def first_boot_user_data(request):
             "path": f"/usr/local/lib/haven/{name}",
             "permissions": "0755",
             "content": script,
-        } for name, script in scripts.items()],
+        } for name, script in scripts.items()] + [{
+            "path": "/etc/haven/instance.json",
+            "permissions": "0644",
+            "content": json.dumps({"hostname": request["hostname"]}) + "\n",
+        }],
         "runcmd": [["/bin/sh", "-ec",
                     f"/usr/bin/python3 /usr/local/lib/haven/init-storage.py {bootstrap_size} {sacred_size}"
                     " && /usr/bin/python3 /usr/local/lib/haven/setup-runtime.py"]],
@@ -317,6 +325,69 @@ def create(request, client):
     return server_id
 
 
+def dns_label(hostname):
+    match = re.fullmatch(r"([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.hvn\.nz", hostname)
+    if not match:
+        raise ControllerError("pilot hostname must be a single valid label under hvn.nz")
+    return match.group(1)
+
+
+def wait_for_ipv4(request, client, server_id):
+    for attempt in range(60):
+        servers = matching_servers(request, client)
+        if len(servers) > 1 or (servers and servers[0]["id"] != server_id):
+            raise ControllerError("Voyager server identity is ambiguous or changed; inspect manually")
+        if servers:
+            server = servers[0]
+            if server.get("status") != "started" or server.get("is_processing") is not False:
+                if attempt < 59:
+                    time.sleep(5)
+                continue
+            addresses = server.get("ip_addresses")
+            if addresses is not None and not isinstance(addresses, dict):
+                raise ControllerError("Voyager returned invalid IP addresses")
+            if isinstance(addresses, dict):
+                ipv4 = addresses.get("ipv4", [])
+                if not isinstance(ipv4, list) or any(not isinstance(item, dict) for item in ipv4):
+                    raise ControllerError("Voyager returned invalid IPv4 inventory")
+                primary = [item for item in ipv4 if item.get("is_primary") is True]
+                if len(primary) > 1:
+                    raise ControllerError("Voyager returned multiple primary IPv4 addresses")
+                if primary:
+                    try:
+                        address = ipaddress.IPv4Address(primary[0]["ip"])
+                    except (KeyError, ValueError, TypeError):
+                        raise ControllerError("Voyager returned an invalid primary IPv4 address") from None
+                    if not address.is_global:
+                        raise ControllerError("Voyager primary IPv4 address is not public")
+                    return str(address)
+        if attempt < 59:
+            time.sleep(5)
+    raise ControllerError("timed out waiting for Voyager primary IPv4; inspect the VM manually")
+
+
+def deploy(request, voyager, azure):
+    label = dns_label(request["hostname"])
+    azure.authenticate()
+    azure.check_available(label)
+    server_id = create(request, voyager)
+    print(json.dumps({"server_id": server_id, "message": "Voyager create accepted; DNS not yet configured."}),
+          flush=True)
+    try:
+        address = wait_for_ipv4(request, voyager, server_id)
+        azure.check_available(label)
+        records = azure.create_records(label, address)
+    except (AzureError, ControllerError, KeyboardInterrupt) as error:
+        raise ControllerError(
+            f"VM {server_id} was created, but DNS did not complete: {error}. "
+            "Do not repeat create; inspect Voyager and Azure DNS manually."
+        ) from None
+    print(json.dumps({"server_id": server_id, "ipv4": address, "records": records,
+                      "url": f'https://{request["hostname"]}',
+                      "message": "Azure DNS configured; propagation, TLS and guest readiness are not verified."}),
+          flush=True)
+
+
 def inspect(request, client):
     matches = matching_servers(request, client)
     servers = []
@@ -392,21 +463,30 @@ def delete(request, client, server_id):
     )
 
 
+ENV_KEYS = {"VOYAGER_API_TOKEN", "AZURE_TENANT_ID", "AZURE_SUBSCRIPTION_ID",
+            "AZURE_RESOURCE_GROUP", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET"}
+
+
+def read_env(env_file):
+    values = {}
+    try:
+        with env_file.open(encoding="utf-8-sig") as file:
+            for line in file:
+                line = line.rstrip("\r\n")
+                if not line.strip() or line.lstrip().startswith("#"):
+                    continue
+                key, separator, value = line.partition("=")
+                if key not in ENV_KEYS or not separator or key in values:
+                    raise ControllerError("env file has an unknown or duplicate entry")
+                values[key] = value
+    except (OSError, UnicodeError):
+        raise ControllerError("could not read env file as UTF-8") from None
+    return values
+
+
 def read_token(env_file=None):
     if env_file is not None:
-        token = None
-        try:
-            with env_file.open(encoding="utf-8-sig") as file:
-                for line in file:
-                    line = line.rstrip("\r\n")
-                    if not line.strip() or line.lstrip().startswith("#"):
-                        continue
-                    key, separator, value = line.partition("=")
-                    if key != "VOYAGER_API_TOKEN" or not separator or token is not None:
-                        raise ControllerError("env file must contain one VOYAGER_API_TOKEN entry")
-                    token = value
-        except (OSError, UnicodeError):
-            raise ControllerError("could not read env file as UTF-8") from None
+        token = read_env(env_file).get("VOYAGER_API_TOKEN")
     else:
         with warnings.catch_warnings():
             warnings.simplefilter("error", getpass.GetPassWarning)
@@ -452,16 +532,15 @@ def main(argv=None):
         elif args.command == "validate":
             print("Request is valid. No resources were created.")
         elif args.command == "create":
-            server_id = create(request, VoyagerClient(read_token(args.env_file)))
-            print(json.dumps({"server_id": server_id,
-                              "message": "Create accepted; guest storage and runtime setup run at first boot. "
-                                         "Inspect Voyager and guest logs; readiness is not verified."},
-                             indent=2))
+            if args.env_file is None:
+                raise ControllerError("create requires --env-file with Voyager and Azure credentials")
+            azure = AzureDNS(read_env(args.env_file))
+            deploy(request, VoyagerClient(read_token(args.env_file)), azure)
         elif args.command == "status":
             print(json.dumps(inspect(request, VoyagerClient(read_token(args.env_file))), indent=2))
         else:
             delete(request, VoyagerClient(read_token(args.env_file)), args.server_id)
-    except (ControllerError, OSError, ValueError, EOFError) as error:
+    except (ControllerError, AzureError, OSError, ValueError, EOFError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1
     return 0

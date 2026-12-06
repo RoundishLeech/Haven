@@ -231,7 +231,8 @@ class PreflightTests(unittest.TestCase):
             {"path": f"/usr/local/lib/haven/{name}", "permissions": "0755",
              "content": (guest / name).read_text()}
             for name in ("init-storage.py", "setup-runtime.py")
-        ])
+        ] + [{"path": "/etc/haven/instance.json", "permissions": "0644",
+              "content": json.dumps({"hostname": REQUEST["hostname"]}) + "\n"}])
         self.assertEqual(config["runcmd"], [
             ["/bin/sh", "-ec", "/usr/bin/python3 /usr/local/lib/haven/init-storage.py 50 20"
              " && /usr/bin/python3 /usr/local/lib/haven/setup-runtime.py"]
