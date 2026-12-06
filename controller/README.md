@@ -6,7 +6,7 @@ The pilot disks are unencrypted: **use disposable test data only**. A VM may inc
 
 ## Configuration and preflight
 
-Keep the existing non-secret request JSON, or copy `example-request.json` to a secure operator machine and replace its placeholder project and SSH key IDs and hostname. The plan, location, image and disk offer IDs are examples, not permanent defaults. Never put credentials or other secrets in the request.
+Keep the existing non-secret request JSON, or copy `example-request.json` to a secure operator machine and replace its placeholder project and SSH key IDs. Its hostname is the default for the create prompt and the default target for status and delete. The plan, location, image and disk offer IDs are examples, not permanent defaults. Never put credentials or other secrets in the request.
 
 The optional non-secret `acme_email` field defaults to `hosting@hvn.nz` and is included in guest first-boot configuration.
 
@@ -30,7 +30,11 @@ python3 controller/haven.py create request.json --env-file .env --authorize-crea
 
 Status queries Voyager for matching servers in the configured project and their disks. It reports all matches and warns about incomplete details. Server status does not establish guest readiness; disk IDs do not establish guest device mapping. Create checks the catalog, project SSH keys and project server inventory and refuses a matching hostname before sending one billable POST. It prints the returned server ID; acceptance does not mean guest setup succeeded.
 
-For create, set `hostname` in the request to a single Haven label under `hvn.nz`, for example `haven1.hvn.nz`. The controller authenticates to Azure and checks for existing A, AAAA or CNAME records for the base, `auth` and `files` names before creating the VM. After creation it waits up to five minutes for the matching server to report `started`, not processing, and a public primary IPv4, checks the DNS names again, and creates three Azure A records using conditional create. It prints the server ID immediately after Voyager accepts creation, then reports each created record and the intended HTTPS URL. It does not publish IPv6, verify DNS propagation, issue a certificate or confirm guest readiness. Azure DNS functionality has not been verified against a live Azure account.
+For create, enter a lowercase Haven label such as `haven1` or the full hostname `haven1.hvn.nz` at the prompt. Press Enter to use the request's hostname. The chosen value is validated before provider access and does not change the request file. For noninteractive use, pass `--hostname haven1` to create instead of prompting.
+
+The controller is stateless: **record the selected hostname and server ID**. If the selected hostname differs from the request file, supply `--hostname haven1` to subsequent `status` and `delete` commands; otherwise they target the request file's hostname. Delete still requires the exact server ID and confirmation.
+
+The controller authenticates to Azure and checks for existing A, AAAA or CNAME records for the base, `auth` and `files` names before creating the VM. After creation it waits up to five minutes for the matching server to report `started`, not processing, and a public primary IPv4, checks the DNS names again, and creates three Azure A records using conditional create. It prints the server ID immediately after Voyager accepts creation, then reports each created record and the intended HTTPS URL. It does not publish IPv6, verify DNS propagation, issue a certificate or confirm guest readiness. Azure DNS functionality has not been verified against a live Azure account.
 
 Existing DNS records block creation rather than being overwritten or adopted. If a VM is created but IP allocation or DNS fails, **do not repeat create**. The error reports the VM ID and any confirmed records; inspect Voyager and Azure manually, including any uncertain DNS write. DNS changes are not rolled back automatically and the delete command does not remove DNS records. Independently verify record ownership and explicitly clean them up if needed.
 

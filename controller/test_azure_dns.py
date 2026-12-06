@@ -3,6 +3,7 @@ import io
 import json
 import unittest
 import urllib.error
+from pathlib import Path
 from unittest.mock import patch
 
 import azure_dns
@@ -89,6 +90,23 @@ class DeploymentTests(unittest.TestCase):
         self.request["hostname"] = "haven1.hvn.nz"
         self.voyager = CreationClient()
         self.azure = FakeAzure()
+
+    def test_interactive_hostname_reaches_voyager_dns_and_guest(self):
+        path = str(Path(__file__).parent / "example-request.json")
+        with patch("builtins.input", return_value="chosen"), \
+                patch.object(haven, "read_env", return_value={}), \
+                patch.object(haven, "read_token", return_value="token"), \
+                patch.object(haven, "AzureDNS", return_value=self.azure), \
+                patch.object(haven, "VoyagerClient", return_value=self.voyager), \
+                patch.object(haven, "wait_for_ipv4", return_value="8.8.8.8"), \
+                patch.object(self.voyager, "create_server", wraps=self.voyager.create_server) as create, \
+                patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(haven.main(["create", path, "--env-file", ".env", "--authorize-create"]), 0)
+        request, user_data = create.call_args.args
+        self.assertEqual(request["hostname"], "chosen.hvn.nz")
+        config = json.loads(user_data.removeprefix("#cloud-config\n"))
+        self.assertEqual(json.loads(config["write_files"][-1]["content"])["hostname"], "chosen.hvn.nz")
+        self.assertIn(("create", "chosen", "8.8.8.8"), self.azure.calls)
 
     def test_deploy_waits_for_matching_vm_then_creates_records(self):
         servers = [

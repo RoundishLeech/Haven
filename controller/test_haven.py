@@ -328,6 +328,69 @@ class LifecycleTests(unittest.TestCase):
             {"id": 42, "name": REQUEST["hostname"], "status": "started", "is_processing": False}
         ]
 
+    def test_create_prompts_and_uses_selected_hostname_without_changing_request(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "request.json"
+            original = json.dumps(REQUEST)
+            path.write_text(original)
+            with patch("builtins.input", return_value="newhaven") as prompt, \
+                    patch.object(haven, "read_env", return_value={}), \
+                    patch.object(haven, "read_token", return_value="token"), \
+                    patch.object(haven, "AzureDNS"), patch.object(haven, "VoyagerClient"), \
+                    patch.object(haven, "deploy") as deploy:
+                self.assertEqual(haven.main(["create", str(path), "--env-file", ".env",
+                                             "--authorize-create"]), 0)
+            self.assertIn(REQUEST["hostname"], prompt.call_args.args[0])
+            request = deploy.call_args.args[0]
+            self.assertEqual(request["hostname"], "newhaven.hvn.nz")
+            config = json.loads(haven.first_boot_user_data(request).removeprefix("#cloud-config\n"))
+            self.assertEqual(json.loads(config["write_files"][-1]["content"])["hostname"],
+                             "newhaven.hvn.nz")
+            self.assertEqual(path.read_text(), original)
+
+    def test_create_blank_prompt_uses_request_hostname(self):
+        path = str(Path(__file__).parent / "example-request.json")
+        with patch("builtins.input", return_value=""), patch.object(haven, "read_env", return_value={}), \
+                patch.object(haven, "read_token", return_value="token"), patch.object(haven, "AzureDNS"), \
+                patch.object(haven, "VoyagerClient"), patch.object(haven, "deploy") as deploy:
+            self.assertEqual(haven.main(["create", path, "--env-file", ".env", "--authorize-create"]), 0)
+        self.assertEqual(deploy.call_args.args[0]["hostname"], REQUEST["hostname"])
+
+    def test_create_invalid_or_cancelled_hostname_never_accesses_credentials(self):
+        path = str(Path(__file__).parent / "example-request.json")
+        for value in ("", "bad..hvn.nz", "UPPER", "-bad", "other.example.com", EOFError, KeyboardInterrupt):
+            with self.subTest(value=value), patch.object(haven, "read_env") as read_env, \
+                    patch.object(haven, "read_token") as read_token, patch.object(haven, "deploy") as deploy:
+                if isinstance(value, str):
+                    args = ["create", path, "--env-file", ".env", "--authorize-create", "--hostname=" + value]
+                    self.assertEqual(haven.main(args), 1)
+                else:
+                    with patch("builtins.input", side_effect=value):
+                        self.assertEqual(haven.main(["create", path, "--env-file", ".env",
+                                                     "--authorize-create"]), 1)
+                read_env.assert_not_called()
+                read_token.assert_not_called()
+                deploy.assert_not_called()
+
+    def test_hostname_option_applies_to_create_status_and_delete(self):
+        path = str(Path(__file__).parent / "example-request.json")
+        for command in ("create", "status", "delete"):
+            args = [command, path, "--env-file", ".env", "--hostname", "chosen.hvn.nz"]
+            if command == "create":
+                args += ["--authorize-create"]
+            elif command == "delete":
+                args += ["--authorize-delete", "--server-id", "42"]
+            with self.subTest(command=command), patch("builtins.input") as prompt, \
+                    patch.object(haven, "read_env", return_value={}), \
+                    patch.object(haven, "read_token", return_value="token"), \
+                    patch.object(haven, "AzureDNS"), patch.object(haven, "VoyagerClient"), \
+                    patch.object(haven, "deploy") as deploy, patch.object(haven, "inspect", return_value={}) as inspect, \
+                    patch.object(haven, "delete") as delete, redirect_stdout(io.StringIO()):
+                self.assertEqual(haven.main(args), 0)
+                self.assertEqual({"create": deploy, "status": inspect, "delete": delete}[command]
+                                 .call_args.args[0]["hostname"], "chosen.hvn.nz")
+                prompt.assert_not_called()
+
     def test_create_and_inspect(self):
         self.assertEqual(haven.create(REQUEST, self.client), 42)
         self.assertEqual(self.client.calls, 1)

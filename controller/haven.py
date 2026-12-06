@@ -348,6 +348,16 @@ def dns_label(hostname):
     return match.group(1)
 
 
+def pilot_hostname(value):
+    if not isinstance(value, str):
+        raise ControllerError("pilot hostname must be a single valid label under hvn.nz")
+    hostname = value.strip()
+    if "." not in hostname:
+        hostname += ".hvn.nz"
+    dns_label(hostname)
+    return hostname
+
+
 def wait_for_ipv4(request, client, server_id):
     for attempt in range(60):
         servers = matching_servers(request, client)
@@ -523,10 +533,11 @@ def main(argv=None):
     parser.add_argument("--authorize-delete", action="store_true", help="authorize one destructive delete")
     parser.add_argument("--server-id", type=int, help="exact Voyager server ID to delete")
     parser.add_argument("--env-file", type=Path, help="read Voyager API token from a local env file")
+    parser.add_argument("--hostname", help="Haven label or FQDN for create, status or delete")
     args = parser.parse_args(argv)
     try:
         with args.request.open(encoding="utf-8") as file:
-            request = validate_request(json.load(file))
+            request = json.load(file)
         if args.authorize_create and args.command != "create":
             raise ControllerError("--authorize-create is only valid for create")
         if args.command == "create" and not args.authorize_create:
@@ -541,6 +552,27 @@ def main(argv=None):
             positive_integer(args.server_id, "server ID")
         if args.env_file is not None and args.command == "validate":
             raise ControllerError("--env-file is not used by validate")
+        if args.hostname is not None and args.command not in ("create", "status", "delete"):
+            raise ControllerError("--hostname is only valid for create, status or delete")
+        if args.command == "create":
+            if args.env_file is None:
+                raise ControllerError("create requires --env-file with Voyager and Azure credentials")
+            if not isinstance(request, dict) or "hostname" not in request:
+                raise ControllerError("request must contain a hostname")
+            if args.hostname is None:
+                try:
+                    selected = input(f"Haven hostname or label [{request['hostname']}]: ")
+                except (EOFError, KeyboardInterrupt):
+                    raise ControllerError("hostname selection cancelled; no create request sent") from None
+                selected = selected.strip() or request["hostname"]
+            else:
+                selected = args.hostname
+            request["hostname"] = pilot_hostname(selected)
+        elif args.hostname is not None:
+            if not isinstance(request, dict) or "hostname" not in request:
+                raise ControllerError("request must contain a hostname")
+            request["hostname"] = pilot_hostname(args.hostname)
+        request = validate_request(request)
         if args.command == "preflight":
             preflight(request, VoyagerClient(read_token(args.env_file)))
             print("Catalog preflight passed. No resources were created.")
@@ -548,8 +580,6 @@ def main(argv=None):
         elif args.command == "validate":
             print("Request is valid. No resources were created.")
         elif args.command == "create":
-            if args.env_file is None:
-                raise ControllerError("create requires --env-file with Voyager and Azure credentials")
             azure = AzureDNS(read_env(args.env_file))
             deploy(request, VoyagerClient(read_token(args.env_file)), azure)
         elif args.command == "status":
