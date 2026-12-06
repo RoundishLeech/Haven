@@ -101,7 +101,7 @@ def first_boot_user_data(request):
                     f"/usr/bin/python3 /usr/local/lib/haven/init-storage.py {bootstrap_size} {sacred_size}"
                     " && /usr/bin/python3 /usr/local/lib/haven/setup-runtime.py"
                     " && /bin/systemctl daemon-reload"
-                    " && /bin/systemctl start haven-first-boot.service"]],
+                    " && /bin/systemctl start --no-block haven-first-boot.service"]],
     }
     return "#cloud-config\n" + json.dumps(config, ensure_ascii=True) + "\n"
 

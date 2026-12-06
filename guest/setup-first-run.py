@@ -199,7 +199,7 @@ BindsTo=docker.service srv-haven-bootstrap.mount srv-haven-sacred.mount
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-TimeoutStartSec=780
+TimeoutStartSec=1500
 ExecStartPre=/usr/bin/python3 /usr/local/lib/haven/setup-runtime.py --verify-mount
 ExecStartPre=/usr/bin/python3 /usr/local/lib/haven/setup-runtime.py --verify-sacred-mount
 ExecStart=/usr/bin/python3 /usr/local/lib/haven/setup-first-run.py --start
@@ -287,17 +287,18 @@ def claim_module():
 
 def wait_for_authentik():
     containers = ("haven-authentik-server", "haven-authentik-worker")
-    for _ in range(150):
+    deadline = time.monotonic() + 900
+    statuses = []
+    while time.monotonic() < deadline:
         statuses = [run("docker", "inspect", "-f",
                         "{{.State.Status}} {{.State.Health.Status}}", name, capture=True).stdout.strip()
                     for name in containers]
         if statuses == ["running healthy", "running healthy"]:
             return
-        if any(value.startswith(("exited ", "dead ")) or value.endswith(" unhealthy")
-               for value in statuses):
-            raise RuntimeError(f"Authentik services failed health checks: {statuses}")
+        if any(value.startswith(("exited ", "dead ")) for value in statuses):
+            raise RuntimeError(f"Authentik services exited during startup: {statuses}")
         time.sleep(2)
-    raise RuntimeError("Authentik services did not become healthy within five minutes")
+    raise RuntimeError(f"Authentik services did not become healthy within 15 minutes: {statuses}")
 
 
 def start():

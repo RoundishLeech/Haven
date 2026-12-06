@@ -158,10 +158,28 @@ class FirstRunSetupTests(unittest.TestCase):
             module.initialize.assert_not_called()
             module.write_completed.assert_called_once_with(root / "state/claim")
 
-    def test_authentik_health_failure_stops_startup(self):
+    def test_authentik_unhealthy_can_recover_during_startup(self):
         with patch.object(setup, "run", side_effect=[
-                SimpleNamespace(stdout="running unhealthy"), SimpleNamespace(stdout="running healthy")]):
-            with self.assertRaisesRegex(RuntimeError, "failed health checks"):
+                SimpleNamespace(stdout="running healthy"), SimpleNamespace(stdout="running unhealthy"),
+                SimpleNamespace(stdout="running healthy"), SimpleNamespace(stdout="running healthy")]), \
+                patch.object(setup.time, "sleep") as sleep:
+            setup.wait_for_authentik()
+        sleep.assert_called_once_with(2)
+
+    def test_authentik_exited_fails_without_waiting(self):
+        with patch.object(setup, "run", side_effect=[
+                SimpleNamespace(stdout="running healthy"), SimpleNamespace(stdout="exited unhealthy")]), \
+                patch.object(setup.time, "sleep") as sleep:
+            with self.assertRaisesRegex(RuntimeError, "exited during startup"):
+                setup.wait_for_authentik()
+        sleep.assert_not_called()
+
+    def test_authentik_still_unhealthy_at_deadline_fails(self):
+        with patch.object(setup.time, "monotonic", side_effect=[0, 0, 900]), \
+                patch.object(setup, "run", side_effect=[
+                    SimpleNamespace(stdout="running healthy"), SimpleNamespace(stdout="running unhealthy")]), \
+                patch.object(setup.time, "sleep"):
+            with self.assertRaisesRegex(RuntimeError, "did not become healthy.*running unhealthy"):
                 setup.wait_for_authentik()
 
     def test_renewal_dry_run_does_not_reload_nginx(self):

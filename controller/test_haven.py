@@ -242,7 +242,7 @@ class PreflightTests(unittest.TestCase):
             ["/bin/sh", "-ec", "/usr/bin/python3 /usr/local/lib/haven/init-storage.py 50 20"
              " && /usr/bin/python3 /usr/local/lib/haven/setup-runtime.py"
              " && /bin/systemctl daemon-reload"
-             " && /bin/systemctl start haven-first-boot.service"]
+             " && /bin/systemctl start --no-block haven-first-boot.service"]
         ])
         self.assertNotIn("VOYAGER_API_TOKEN", user_data)
 
