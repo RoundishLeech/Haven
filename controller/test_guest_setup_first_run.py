@@ -35,6 +35,7 @@ class FirstRunSetupTests(unittest.TestCase):
                     patch.object(setup, "verify_disks"), patch.object(setup, "install_packages"), \
                     patch.object(setup, "wait_for_clock"), patch.object(setup, "wait_for_dns"), \
                     patch.object(setup, "wait_for_acme_webroot"), \
+                    patch.object(setup, "bootstrap_password_hash", return_value="pbkdf2_sha256$test"), \
                     patch.object(setup, "instance", return_value=("example.hvn.nz", "admin@example.com")), \
                     patch.object(setup.os, "chown"), patch.object(setup, "cleanup_acme"), \
                     patch.object(setup, "certbot") as certbot, \
@@ -47,6 +48,8 @@ class FirstRunSetupTests(unittest.TestCase):
             self.assertTrue((root / "systemd/haven-pilot.service").is_file())
             self.assertTrue(any("haven-pilot.service" in call.args for call in run.call_args_list))
             self.assertEqual((root / "bootstrap/secrets/authentik.env").stat().st_mode & 0o077, 0)
+            self.assertTrue((root / "bootstrap/secrets/first-run/token").is_file())
+            self.assertFalse((root / "bootstrap/secrets/authentik-worker.env").exists())
 
     def test_dns_failure_cleans_up_acme_and_does_not_create_services(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -188,6 +191,36 @@ class FirstRunSetupTests(unittest.TestCase):
                 patch.object(setup.time, "sleep") as sleep:
             setup.wait_for_authentik()
         sleep.assert_called_once_with(2)
+
+    def test_bootstrap_worker_is_replaced_without_bootstrap_secrets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "state").mkdir()
+            pending = root / "state/bootstrap-worker-pending"
+            pending.touch()
+            with patch.object(setup, "BASE", root), patch.object(setup, "run") as run, \
+                    patch.object(setup, "docker_create") as create, \
+                    patch.object(setup, "wait_for_authentik") as healthy:
+                setup.retire_bootstrap_worker()
+            self.assertFalse(pending.exists())
+            self.assertEqual(run.call_args_list[0].args, ("docker", "stop", "haven-authentik-worker"))
+            self.assertEqual(run.call_args_list[1].args, ("docker", "rm", "haven-authentik-worker"))
+            self.assertIn(str(root / "secrets/authentik.env"), create.call_args.args)
+            self.assertNotIn("AUTHENTIK_BOOTSTRAP_TOKEN", str(create.call_args))
+            healthy.assert_called_once()
+
+    def test_failed_worker_replacement_keeps_pending_marker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "state").mkdir()
+            pending = root / "state/bootstrap-worker-pending"
+            pending.touch()
+            with patch.object(setup, "BASE", root), patch.object(setup, "run"), \
+                    patch.object(setup, "docker_create"), \
+                    patch.object(setup, "wait_for_authentik", side_effect=RuntimeError("unhealthy")):
+                with self.assertRaises(RuntimeError):
+                    setup.retire_bootstrap_worker()
+            self.assertTrue(pending.exists())
 
     def test_authentik_exited_fails_without_waiting(self):
         with patch.object(setup, "run", side_effect=[

@@ -89,13 +89,33 @@ def nginx_config(hostname, tls):
         ssl_protocols TLSv1.2 TLSv1.3;
         location / {{
             root /var/www/claim;
-            try_files /complete.html @first_run;
+            if (-f /var/www/claim/complete.html) {{ return 302 https://auth.{hostname}/; }}
+            try_files /nonexistent @first_run;
         }}
         location @first_run {{
             set $first_run http://haven-first-run:8080;
             proxy_pass $first_run;
             proxy_set_header Host $host;
             proxy_set_header X-Forwarded-Proto https;
+        }}
+    }}
+    server {{
+        listen 443;
+        server_name auth.{hostname};
+        ssl_certificate /etc/letsencrypt/live/{hostname}/fullchain.pem;
+        ssl_certificate_key /etc/letsencrypt/live/{hostname}/privkey.pem;
+        ssl_protocols TLSv1.2 TLSv1.3;
+        if (!-f /var/www/claim/complete.html) {{ return 404; }}
+        location / {{
+            set $authentik http://haven-authentik-server:9000;
+            proxy_pass $authentik;
+            proxy_http_version 1.1;
+            proxy_set_header Host $host;
+            proxy_set_header X-Forwarded-Host $host;
+            proxy_set_header X-Forwarded-Proto https;
+            proxy_set_header X-Forwarded-For $remote_addr;
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection $connection_upgrade;
         }}
     }}
     server {{
@@ -107,9 +127,16 @@ def nginx_config(hostname, tls):
     }}
 """ if tls else ""
     # HTTP never forwards owner details; it only serves the ACME challenge.
-    return f"""events {{}}
+    return f"""error_log /dev/stderr notice;
+events {{}}
 http {{
     resolver 127.0.0.11 valid=10s ipv6=off;
+    resolver_timeout 5s;
+    proxy_connect_timeout 5s;
+    map $http_upgrade $connection_upgrade {{
+        default upgrade;
+        '' close;
+    }}
     server {{
         listen 80 default_server;
         server_name _;
@@ -179,24 +206,48 @@ def wait_for_clock():
     raise RuntimeError("system clock did not synchronize; check guest time synchronization")
 
 
+def bootstrap_password_hash():
+    bootstrap_password = secrets.token_urlsafe(48)
+    # The pinned Authentik version uses Django's default PBKDF2 hasher.
+    password_hash = subprocess.run(
+        ["docker", "run", "--rm", "-i", "--entrypoint", "python", AUTHENTIK, "-c",
+         "from django.conf import settings; settings.configure(); "
+         "from django.contrib.auth.hashers import make_password; print(make_password(input()))"],
+        input=bootstrap_password + "\n", text=True, capture_output=True, check=True,
+    ).stdout.strip()
+    if not password_hash.startswith(("pbkdf2_sha256$", "argon2$", "bcrypt_sha256$", "scrypt$")):
+        raise RuntimeError("Authentik password hashing returned an invalid result")
+    return password_hash
+
+
 def create_containers(hostname):
     envfile = BASE / "secrets/authentik.env"
-    password, secret = secrets.token_urlsafe(36), secrets.token_urlsafe(64)
+    password, secret, token = secrets.token_urlsafe(36), secrets.token_urlsafe(64), secrets.token_urlsafe(48)
+    password_hash = bootstrap_password_hash()
     write(envfile, f"POSTGRES_USER=authentik\nPOSTGRES_DB=authentik\nPOSTGRES_PASSWORD={password}\n"
           f"AUTHENTIK_POSTGRESQL__HOST=haven-postgresql\nAUTHENTIK_POSTGRESQL__USER=authentik\n"
           f"AUTHENTIK_POSTGRESQL__NAME=authentik\nAUTHENTIK_POSTGRESQL__PASSWORD={password}\n"
-          f"AUTHENTIK_SECRET_KEY={secret}\n")
+          f"AUTHENTIK_SECRET_KEY={secret}\nAUTHENTIK_WEB__BASE_URL=https://auth.{hostname}\n")
+    bootstrap_dir = BASE / "secrets/first-run"
+    bootstrap_dir.mkdir(mode=0o700)
+    write(bootstrap_dir / "token", token)
+    worker_env = BASE / "secrets/authentik-worker.env"
+    write(worker_env, envfile.read_text(encoding="utf-8")
+          + f"AUTHENTIK_BOOTSTRAP_TOKEN={token}\nAUTHENTIK_BOOTSTRAP_PASSWORD_HASH={password_hash}\n")
+    write(BASE / "state/bootstrap-worker-pending", "Replace bootstrap worker before claim.\n")
     docker_create("haven-postgresql", "--env-file", str(envfile), "--mount",
                   mount(BASE / "state/postgres", "/var/lib/postgresql/data"), POSTGRES)
     for role in ("server", "worker"):
-        docker_create("haven-authentik-" + role, "--env-file", str(envfile),
+        docker_create("haven-authentik-" + role, "--env-file", str(worker_env if role == "worker" else envfile),
                       "--mount", mount(BASE / "state/authentik-media", "/media"),
                       "--mount", mount(BASE / "state/authentik-templates", "/templates"),
                       AUTHENTIK, role)
+    worker_env.unlink()
     docker_create("haven-first-run", "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=32m",
                   "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                   "--env", f"HAVEN_HOSTNAME={hostname}",
                   "--mount", mount(BASE / "state/claim", "/state"),
+                  "--mount", mount(bootstrap_dir, "/run/haven-bootstrap"),
                   "--mount", mount(SACRED, "/sacred"), "haven-first-run:pilot")
     docker_create("haven-nginx", "-p", "0.0.0.0:80:80", "-p", "0.0.0.0:443:443",
                   "--mount", mount(BASE / "config/nginx.conf", "/etc/nginx/nginx.conf", True),
@@ -224,7 +275,7 @@ BindsTo=docker.service srv-haven-bootstrap.mount srv-haven-sacred.mount
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-TimeoutStartSec=1500
+TimeoutStartSec=2100
 ExecStartPre=/usr/bin/python3 /usr/local/lib/haven/setup-runtime.py --verify-mount
 ExecStartPre=/usr/bin/python3 /usr/local/lib/haven/setup-runtime.py --verify-sacred-mount
 ExecStart=/usr/bin/python3 /usr/local/lib/haven/setup-first-run.py --start
@@ -327,6 +378,21 @@ def wait_for_authentik():
     raise RuntimeError(f"Authentik services did not become healthy within 15 minutes: {statuses}")
 
 
+def retire_bootstrap_worker():
+    pending = BASE / "state/bootstrap-worker-pending"
+    if not pending.exists():
+        return
+    run("docker", "stop", "haven-authentik-worker")
+    run("docker", "rm", "haven-authentik-worker")
+    docker_create("haven-authentik-worker", "--env-file", str(BASE / "secrets/authentik.env"),
+                  "--mount", mount(BASE / "state/authentik-media", "/media"),
+                  "--mount", mount(BASE / "state/authentik-templates", "/templates"),
+                  AUTHENTIK, "worker")
+    run("docker", "start", "haven-authentik-worker")
+    wait_for_authentik()
+    pending.unlink()
+
+
 def start():
     verify_disks()
     wait_for_clock()
@@ -352,6 +418,7 @@ def start():
         raise RuntimeError("Authentik database did not become ready")
     run("docker", "start", "haven-authentik-server", "haven-authentik-worker")
     wait_for_authentik()
+    retire_bootstrap_worker()
     if claim_state in (None, "open"):
         run("docker", "start", "haven-first-run")
     run("docker", "start", "haven-nginx")

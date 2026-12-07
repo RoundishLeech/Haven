@@ -1,11 +1,14 @@
 import importlib.util
+import io
 import json
 import os
 import sqlite3
 import subprocess
 import tempfile
 import unittest
+from email.message import Message
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 
@@ -16,6 +19,8 @@ spec.loader.exec_module(first_run)
 
 FIELDS = {"first_name": "Test", "surname": "User", "preferred_first_name": "",
           "external_email": "test@example.com", "external_mobile": ""}
+USERNAME = "test-owner"
+PASSWORD = "disposable-test-password"
 
 
 class FirstRunTests(unittest.TestCase):
@@ -30,6 +35,12 @@ class FirstRunTests(unittest.TestCase):
         self.addCleanup(os.umask, self.previous_umask)
         with patch.object(first_run.secrets, "randbelow", return_value=123):
             first_run.initialize(self.db, self.console)
+        self.provision_patch = patch.object(first_run, "provision_owner")
+        self.provision = self.provision_patch.start()
+        self.addCleanup(self.provision_patch.stop)
+
+    def claim(self, code):
+        return first_run.claim(code, FIELDS, USERNAME, PASSWORD, PASSWORD, self.db, self.directory)
 
     def test_code_only_in_console_and_initialize_is_single_use(self):
         self.assertIn("00123", self.console.read_text())
@@ -39,23 +50,23 @@ class FirstRunTests(unittest.TestCase):
 
     def test_five_wrong_attempts_lock_across_connections(self):
         for _ in range(5):
-            self.assertEqual(first_run.claim("99999", FIELDS, self.db, self.directory), "incorrect")
+            self.assertEqual(self.claim("99999"), "incorrect")
         self.assertEqual(first_run.state(self.db), "locked")
-        self.assertEqual(first_run.claim("00123", FIELDS, self.db, self.directory), "unavailable")
+        self.assertEqual(self.claim("00123"), "unavailable")
         self.assertFalse((self.directory / "first-run").exists())
 
     def test_expired_code_cannot_claim(self):
         with first_run.connect(self.db) as db:
             db.execute("UPDATE claim SET expires = 0")
         self.assertEqual(first_run.state(self.db), "expired")
-        self.assertEqual(first_run.claim("00123", FIELDS, self.db, self.directory), "unavailable")
+        self.assertEqual(self.claim("00123"), "unavailable")
 
     def test_elapsed_monotonic_deadline_survives_wall_clock_rollback(self):
         with first_run.connect(self.db) as db:
             db.execute("UPDATE claim SET monotonic_expires = 0")
         with patch.object(first_run.time, "time", return_value=0):
             self.assertEqual(first_run.state(self.db), "expired")
-        self.assertEqual(first_run.claim("00123", FIELDS, self.db, self.directory), "unavailable")
+        self.assertEqual(self.claim("00123"), "unavailable")
 
     def test_restart_reanchors_remaining_lifetime_to_monotonic_clock(self):
         boot = self.directory / "boot-id"
@@ -72,7 +83,8 @@ class FirstRunTests(unittest.TestCase):
             self.assertEqual(first_run.state(self.db), "expired")
 
     def test_success_creates_restricted_owner_data_and_local_ca_once(self):
-        self.assertEqual(first_run.claim("00123", FIELDS, self.db, self.directory), "completed")
+        self.assertEqual(self.claim("00123"), "completed")
+        self.provision.assert_called_once_with(FIELDS, USERNAME, PASSWORD)
         owner = self.directory / "first-run"
         self.assertEqual(json.loads((owner / "owner.json").read_text()), FIELDS)
         for filename in ("owner.json", "ssh-key", "personal-ca.key"):
@@ -83,14 +95,79 @@ class FirstRunTests(unittest.TestCase):
         self.assertIn("CA:TRUE", cert)
         self.assertEqual(first_run.state(self.db), "completed")
         self.assertIn("FirstRun complete", (self.directory / "complete.html").read_text())
-        self.assertEqual(first_run.claim("00123", FIELDS, self.db, self.directory), "unavailable")
+        self.assertEqual(self.claim("00123"), "unavailable")
 
     def test_failed_key_generation_consumes_claim(self):
         with patch.object(first_run, "create_owner_data", side_effect=OSError("failure")):
-            with self.assertRaises(OSError):
-                first_run.claim("00123", FIELDS, self.db, self.directory)
+            with self.assertRaises(RuntimeError):
+                self.claim("00123")
         self.assertEqual(first_run.state(self.db), "failed")
-        self.assertEqual(first_run.claim("00123", FIELDS, self.db, self.directory), "unavailable")
+        self.assertEqual(self.claim("00123"), "unavailable")
+
+    def test_authentik_failure_never_completes_claim(self):
+        self.provision.side_effect = RuntimeError("Authentik unavailable")
+        with self.assertRaises(RuntimeError):
+            self.claim("00123")
+        self.assertEqual(first_run.state(self.db), "failed")
+        self.assertFalse((self.directory / "complete.html").exists())
+
+    def test_invalid_credentials_do_not_consume_claim(self):
+        with self.assertRaises(ValueError):
+            first_run.claim("00123", FIELDS, USERNAME, PASSWORD, "different", self.db, self.directory)
+        self.assertEqual(first_run.state(self.db), "open")
+
+    def test_successful_post_redirects_to_authentik_sign_in(self):
+        body = ("code=00123&first_name=Test&surname=User&preferred_first_name="
+                "&external_email=test%40example.com&external_mobile=&username=test-owner"
+                "&password=disposable-test-password&confirmation=disposable-test-password").encode()
+        handler = object.__new__(first_run.Handler)
+        handler.server = SimpleNamespace(hostname="test.hvn.nz", shutdown=unittest.mock.Mock())
+        handler.path = "/"
+        handler.headers = Message()
+        handler.headers["Host"] = "test.hvn.nz"
+        handler.headers["Origin"] = "https://test.hvn.nz"
+        handler.headers["Content-Type"] = "application/x-www-form-urlencoded"
+        handler.headers["Content-Length"] = str(len(body))
+        handler.rfile = io.BytesIO(body)
+        handler.wfile = io.BytesIO()
+        handler.send_response = unittest.mock.Mock()
+        handler.send_header = unittest.mock.Mock()
+        handler.end_headers = unittest.mock.Mock()
+        with patch.object(first_run, "claim", return_value="completed"), \
+                patch.object(first_run.threading, "Thread"):
+            handler.do_POST()
+        handler.send_response.assert_called_once_with(303)
+        handler.send_header.assert_any_call("Location", "https://auth.test.hvn.nz/")
+
+    def test_owner_api_verifies_admin_and_revokes_bootstrap_token(self):
+        self.provision_patch.stop()
+        token = self.directory / "token"
+        token.write_text("test-token")
+        results = [
+            {"results": [{"name": "authentik Admins", "is_superuser": True, "pk": "group-id"}]},
+            {"pk": 42}, None,
+            {"username": USERNAME, "is_active": True, "is_superuser": True, "password_device": 5},
+            None,
+        ]
+        with patch.object(first_run, "authentik_request", side_effect=results) as request:
+            first_run.provision_owner(FIELDS, USERNAME, PASSWORD, token)
+        self.assertFalse(token.exists())
+        self.assertEqual(request.call_args_list[-1].args[:2],
+                         ("DELETE", "/api/v3/core/tokens/authentik-bootstrap-token/"))
+
+    def test_owner_api_does_not_revoke_on_failed_verification(self):
+        self.provision_patch.stop()
+        token = self.directory / "token"
+        token.write_text("test-token")
+        results = [
+            {"results": [{"name": "authentik Admins", "is_superuser": True, "pk": "group-id"}]},
+            {"pk": 42}, None,
+            {"username": USERNAME, "is_active": True, "is_superuser": False, "password_device": 5},
+        ]
+        with patch.object(first_run, "authentik_request", side_effect=results):
+            with self.assertRaises(RuntimeError):
+                first_run.provision_owner(FIELDS, USERNAME, PASSWORD, token)
+        self.assertTrue(token.exists())
 
     def test_missing_state_is_not_created_by_read(self):
         missing = self.directory / "missing.sqlite3"

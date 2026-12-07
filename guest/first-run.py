@@ -4,6 +4,7 @@
 import hashlib
 import json
 import os
+import re
 import secrets
 import sqlite3
 import subprocess
@@ -11,6 +12,8 @@ import sys
 import threading
 import time
 import urllib.parse
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -20,6 +23,7 @@ FIELDS = ("first_name", "surname", "preferred_first_name", "external_email", "ex
 LIFETIME = 15 * 60
 MAX_ATTEMPTS = 5
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
+BOOTSTRAP_TOKEN = Path("/run/haven-bootstrap/token")
 
 
 def digest(salt, code):
@@ -88,8 +92,69 @@ def validate_fields(fields):
     return fields
 
 
-def claim(code, fields, path=DB, data=DATA):
+def validate_credentials(username, password, confirmation):
+    if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.@+-]{0,149}", username)
+            or username.lower() == "akadmin" or len(password) < 12 or len(password) > 200
+            or password != confirmation or any(ord(char) < 32 for char in password)):
+        raise ValueError("Invalid owner credentials.")
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def authentik_request(method, path, token, body=None):
+    request = urllib.request.Request(
+        "http://haven-authentik-server:9000" + path,
+        data=json.dumps(body).encode("utf-8") if body is not None else None,
+        headers={"Authorization": "Bearer " + token, "Content-Type": "application/json",
+                 "Host": "auth." + os.environ["HAVEN_HOSTNAME"],
+                 "X-Forwarded-Proto": "https"},
+        method=method,
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    try:
+        with opener.open(request, timeout=30) as response:
+            content = response.read(1024 * 1024 + 1)
+            if len(content) > 1024 * 1024:
+                raise RuntimeError("Authentik response exceeded the size limit")
+            return json.loads(content) if content else None
+    except urllib.error.HTTPError as error:
+        raise RuntimeError(f"Authentik {method} {path} returned HTTP {error.code}") from error
+    except urllib.error.URLError as error:
+        raise RuntimeError(f"Authentik {method} {path} could not be reached") from error
+
+
+def provision_owner(fields, username, password, token_path=BOOTSTRAP_TOKEN):
+    token = token_path.read_text(encoding="utf-8").strip()
+    if not token:
+        raise RuntimeError("Authentik bootstrap token is missing")
+    groups = authentik_request("GET", "/api/v3/core/groups/?name=authentik%20Admins", token)
+    matches = [group for group in groups["results"]
+               if group["name"] == "authentik Admins" and group["is_superuser"]]
+    if len(matches) != 1:
+        raise RuntimeError("Authentik administrator group was not found uniquely")
+    owner = authentik_request("POST", "/api/v3/core/users/", token, {
+        "username": username, "name": fields["first_name"] + " " + fields["surname"],
+        "email": fields["external_email"], "groups": [matches[0]["pk"]],
+    })
+    user_id = owner["pk"]
+    if not isinstance(user_id, int) or user_id < 1:
+        raise RuntimeError("Authentik returned an invalid owner ID")
+    authentik_request("POST", f"/api/v3/core/users/{user_id}/set_password/", token,
+                      {"password": password})
+    owner = authentik_request("GET", f"/api/v3/core/users/{user_id}/", token)
+    if (owner["username"] != username or not owner["is_active"]
+            or not owner["is_superuser"] or owner["password_device"] is None):
+        raise RuntimeError("Authentik owner verification failed")
+    authentik_request("DELETE", "/api/v3/core/tokens/authentik-bootstrap-token/", token)
+    token_path.unlink()
+
+
+def claim(code, fields, username, password, confirmation, path=DB, data=DATA):
     fields = validate_fields(fields)
+    validate_credentials(username, password, confirmation)
     with connect(path) as db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT status, salt, digest, expires, attempts, boot_id, "
@@ -110,12 +175,17 @@ def claim(code, fields, path=DB, data=DATA):
             return "incorrect"
         # Consume the claim before any writes: interrupted setup cannot be repeated.
         db.execute("UPDATE claim SET status = 'processing'")
+    stage = "owner data"
     try:
         create_owner_data(data, fields)
-    except (OSError, subprocess.CalledProcessError):
+        stage = "Authentik account"
+        provision_owner(fields, username, password)
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.CalledProcessError) as error:
         with connect(path) as db:
             db.execute("UPDATE claim SET status = 'failed'")
-        raise
+        detail = str(error) if isinstance(error, RuntimeError) else type(error).__name__
+        print(f"FirstRun {stage} failed: {detail}", file=sys.stderr, flush=True)
+        raise RuntimeError("Owner provisioning failed; rebuild the disposable VM") from error
     with connect(path) as db:
         db.execute("UPDATE claim SET status = 'completed'")
     write_completed(path.parent)
@@ -129,8 +199,7 @@ def write_completed(directory):
     fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
     with os.fdopen(fd, "w", encoding="utf-8") as file:
         os.fchmod(file.fileno(), 0o644)
-        file.write("<!doctype html><title>Haven</title><h1>FirstRun complete</h1>"
-                   "<p>Authentik must be configured separately.</p>\n")
+        file.write("<!doctype html><title>Haven</title><h1>FirstRun complete</h1>\n")
 
 
 def create_owner_data(data, fields):
@@ -206,6 +275,10 @@ class Handler(BaseHTTPRequestHandler):
 <p><label>Preferred first name <input name="preferred_first_name" maxlength="200"></label></p>
 <p><label>External email <input name="external_email" type="email" maxlength="200" required></label></p>
 <p><label>External mobile <input name="external_mobile" maxlength="200"></label></p>
+<p><label>Username <input name="username" maxlength="150" required autocomplete="username"></label></p>
+<p>Use at least 12 characters for the password.</p>
+<p><label>Password <input name="password" type="password" minlength="12" maxlength="200" required autocomplete="new-password"></label></p>
+<p><label>Confirm password <input name="confirmation" type="password" minlength="12" maxlength="200" required autocomplete="new-password"></label></p>
 <button type="submit">Complete FirstRun</button></form></html>""")
 
     def do_POST(self):
@@ -218,20 +291,25 @@ class Handler(BaseHTTPRequestHandler):
             if length < 1 or length > 8192:
                 raise ValueError("Invalid form.")
             raw = self.rfile.read(length).decode("utf-8")
-            form = urllib.parse.parse_qs(raw, keep_blank_values=True, strict_parsing=True, max_num_fields=6)
-            if set(form) != set(FIELDS) | {"code"} or any(len(values) != 1 for values in form.values()):
+            form = urllib.parse.parse_qs(raw, keep_blank_values=True, strict_parsing=True, max_num_fields=9)
+            if set(form) != set(FIELDS) | {"code", "username", "password", "confirmation"} or any(len(values) != 1 for values in form.values()):
                 raise ValueError("Invalid form.")
-            result = claim(form["code"][0], {key: form[key][0] for key in FIELDS})
+            result = claim(form["code"][0], {key: form[key][0] for key in FIELDS},
+                           form["username"][0], form["password"][0], form["confirmation"][0])
         except (UnicodeError, ValueError):
             return self.respond(400, "Invalid form. Check the fields and try again.")
-        except (OSError, sqlite3.Error, RuntimeError, subprocess.CalledProcessError):
+        except (OSError, sqlite3.Error, KeyError, TypeError, RuntimeError, subprocess.CalledProcessError):
             print("FirstRun failed; inspect the guest and rebuild the disposable VM.", file=sys.stderr, flush=True)
             return self.respond(500, "FirstRun failed. Inspect the guest and rebuild the disposable VM.")
         if result == "incorrect":
             return self.respond(403, "Incorrect code. Five incorrect attempts lock FirstRun.")
         if result == "unavailable":
             return self.respond(410, "FirstRun is unavailable. Rebuild the pilot.")
-        self.respond(200, "FirstRun complete. Authentik must be configured separately.")
+        self.send_response(303)
+        self.send_header("Location", "https://auth." + self.server.hostname + "/")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
         self.wfile.flush()
         threading.Thread(target=self.server.shutdown, daemon=True).start()
 
