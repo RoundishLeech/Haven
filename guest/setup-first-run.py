@@ -13,7 +13,9 @@ import secrets
 import socket
 import subprocess
 import sys
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 BOOTSTRAP = Path("/srv/haven/bootstrap")
@@ -34,6 +36,42 @@ AUTHENTIK = "ghcr.io/goauthentik/server:2026.11.0@sha256:2621c13c611ef730d1c8bbc
 HOMEPAGE = "ghcr.io/gethomepage/homepage:v2.9.1@sha256:62d91aa40aaa6ce04facb0d378d683f0b1e1b55c5d529153ecf589d87e5fd35e"
 CONTAINERS = ("haven-nginx", "haven-first-run", "haven-authentik-server",
               "haven-authentik-worker", "haven-postgresql", "haven-homepage")
+CONSOLE = Path("/dev/console")
+
+
+def progress(message):
+    line = f"[Haven] {message}"
+    print(line, flush=True)
+    with CONSOLE.open("a", encoding="ascii") as console:
+        console.write(line + "\n")
+
+
+@contextmanager
+def stage(message):
+    started = time.monotonic()
+    progress(f"{message}: starting.")
+    stopped = threading.Event()
+
+    def heartbeat():
+        while not stopped.wait(30):
+            progress(f"{message}: still working ({int(time.monotonic() - started)}s elapsed).")
+
+    worker = threading.Thread(target=heartbeat, daemon=True)
+    worker.start()
+    completed = False
+    try:
+        yield
+        completed = True
+    finally:
+        stopped.set()
+        worker.join()
+        outcome = "complete" if completed else "FAILED; inspect the provisioning journal"
+        progress(f"{message}: {outcome} ({int(time.monotonic() - started)}s elapsed).")
+
+
+def provision(message, operation, *args):
+    with stage(message):
+        return operation(*args)
 
 
 def run(*args, capture=False, env=None):
@@ -292,8 +330,9 @@ def certbot(*args):
 
 
 def docker_create(name, *args):
-    run("docker", "create", "--name", name, "--label", "org.haven.pilot=true",
-        "--restart", "no", "--network", NETWORK, *args)
+    provision(f"Preparing {name} (downloading image if needed)", run,
+              "docker", "create", "--name", name, "--label", "org.haven.pilot=true",
+              "--restart", "no", "--network", NETWORK, *args)
 
 
 def mount(source, destination, readonly=False):
@@ -416,7 +455,9 @@ WantedBy=timers.target
 
 
 def setup():
-    verify_disks()
+    progress("Provisioning started. Progress updates repeat every 30s during long stages; "
+             "do not enter owner details until HTTPS is ready.")
+    provision("Verifying storage", verify_disks)
     hostname, email = instance()
     marker = STATE / "first-run-setup-started"
     write(marker, "First Run Process attempted; do not rerun on this VM.\n")
@@ -435,16 +476,17 @@ def setup():
         path = BASE / "config/homepage" / name
         write(path, content)
         os.chown(path, 1000, 1000)
-    install_packages()
+    provision("Installing DNS, certificate and time-sync packages", install_packages)
     verify_disks()
-    wait_for_clock()
+    provision("Waiting for clock synchronization (up to 2 minutes)", wait_for_clock)
     address = public_ipv4()
-    configure_dns(hostname, address)
-    wait_for_dns(hostname, address)
-    certbot("certonly", "--authenticator", "dns-rfc2136",
-            "--dns-rfc2136-credentials", str(BASE / "secrets/rfc2136.ini"),
-            "--dns-rfc2136-propagation-seconds", "10", "--agree-tos",
-            "--email", email, "-d", hostname, "-d", "*." + hostname)
+    provision("Configuring authoritative DNS", configure_dns, hostname, address)
+    provision("Waiting for public DNS delegation (up to 30 minutes)", wait_for_dns, hostname, address)
+    provision("Requesting base and wildcard HTTPS certificate", certbot,
+              "certonly", "--authenticator", "dns-rfc2136",
+              "--dns-rfc2136-credentials", str(BASE / "secrets/rfc2136.ini"),
+              "--dns-rfc2136-propagation-seconds", "10", "--agree-tos",
+              "--email", email, "-d", hostname, "-d", "*." + hostname)
     verify_disks()
     write(BASE / "config/nginx.conf", nginx_config(hostname))
     write(BASE / "config/Dockerfile", f"""FROM {PYTHON}
@@ -452,17 +494,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends openssh-client 
 COPY first-run.py /app/first-run.py
 CMD ["python", "/app/first-run.py"]
 """)
-    run("docker", "build", "-t", "haven-first-run:pilot", "-f",
-        str(BASE / "config/Dockerfile"), str(SCRIPTS))
+    provision("Building FirstRun container image", run,
+              "docker", "build", "-t", "haven-first-run:pilot", "-f",
+              str(BASE / "config/Dockerfile"), str(SCRIPTS))
     run("docker", "network", "create", "--label", "org.haven.pilot=true", NETWORK)
     create_containers(hostname)
     unit_files()
     write(STATE / "first-run-configured", "Haven pilot containers configured.\n")
     run("systemctl", "daemon-reload")
+    progress("Starting guest services; database and identity initialization may take several minutes.")
     run("systemctl", "start", "haven-pilot.service")
     run("systemctl", "enable", "haven-pilot.service")
     run("systemctl", "enable", "--now", "haven-cert-renew.timer")
-    print("Haven First Run Process started; inspect HTTPS and the VM console.", flush=True)
+    progress(f"Provisioning complete. Open https://{hostname}/ and use the claim code on this console.")
 
 
 def claim_module():
@@ -519,8 +563,8 @@ def retire_bootstrap_worker():
 
 
 def start():
-    verify_disks()
-    wait_for_clock()
+    provision("Checking service storage", verify_disks)
+    provision("Waiting for clock synchronization (up to 2 minutes)", wait_for_clock)
     if not (STATE / "first-run-configured").is_file():
         raise RuntimeError("First Run Process was not fully configured; rebuild the VM")
     hostname, _ = instance()
@@ -531,36 +575,42 @@ def start():
         module.write_completed(claim.parent)
     elif claim_state not in (None, "open"):
         print(f"FirstRun claim is {claim_state}; rebuild the disposable VM.", file=sys.stderr, flush=True)
-    run("docker", "start", "haven-postgresql")
-    for _ in range(60):
-        result = subprocess.run(["docker", "exec", "haven-postgresql", "pg_isready",
-                                 "-U", "authentik", "-d", "authentik"],
-                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        if result.returncode == 0:
-            break
-        time.sleep(2)
-    else:
-        raise RuntimeError("Authentik database did not become ready")
-    run("docker", "start", "haven-authentik-server", "haven-authentik-worker")
-    wait_for_authentik()
-    retire_bootstrap_worker()
-    run("docker", "start", "haven-homepage")
-    wait_for_homepage()
-    if claim_state in (None, "open"):
-        run("docker", "start", "haven-first-run")
-        run("docker", "exec", "haven-first-run", "python", "/app/first-run.py", "--wait-authentik")
-    run("docker", "start", "haven-nginx")
-    if claim_state in (None, "open"):
+    with stage("Starting database (readiness wait up to 2 minutes)"):
+        run("docker", "start", "haven-postgresql")
         for _ in range(60):
-            probe = subprocess.run(["curl", "--fail", "--silent", "--show-error", "--noproxy", "*",
-                                    "--resolve", f"{hostname}:443:127.0.0.1",
-                                    f"https://{hostname}/health"],
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            if probe.returncode == 0:
+            result = subprocess.run(["docker", "exec", "haven-postgresql", "pg_isready",
+                                     "-U", "authentik", "-d", "authentik"],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if result.returncode == 0:
                 break
             time.sleep(2)
         else:
-            raise RuntimeError("trusted HTTPS FirstRun endpoint did not become ready")
+            raise RuntimeError("Authentik database did not become ready")
+    with stage("Starting identity services (health wait up to 15 minutes)"):
+        run("docker", "start", "haven-authentik-server", "haven-authentik-worker")
+        wait_for_authentik()
+    provision("Finalizing identity bootstrap (health wait up to 15 minutes)", retire_bootstrap_worker)
+    with stage("Starting Homepage (health wait up to 2 minutes)"):
+        run("docker", "start", "haven-homepage")
+        wait_for_homepage()
+    if claim_state in (None, "open"):
+        run("docker", "start", "haven-first-run")
+        provision("Waiting for identity flows and SSO (up to 5 minutes)", run,
+                  "docker", "exec", "haven-first-run", "python", "/app/first-run.py", "--wait-authentik")
+    run("docker", "start", "haven-nginx")
+    if claim_state in (None, "open"):
+        with stage("Verifying trusted HTTPS (up to 2 minutes)"):
+            for _ in range(60):
+                probe = subprocess.run(["curl", "--fail", "--silent", "--show-error", "--noproxy", "*",
+                                        "--resolve", f"{hostname}:443:127.0.0.1",
+                                        f"https://{hostname}/health"],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if probe.returncode == 0:
+                    break
+                time.sleep(2)
+            else:
+                raise RuntimeError("trusted HTTPS FirstRun endpoint did not become ready")
+        progress(f"HTTPS is ready at https://{hostname}/.")
         if claim_state is None:
             module.initialize(claim, Path("/dev/console"))
 
@@ -593,5 +643,7 @@ if __name__ == "__main__":
         else:
             raise RuntimeError("invalid arguments")
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.CalledProcessError) as error:
+        progress("Guest operation FAILED. Inspect journalctl -u haven-first-boot.service "
+                 "-u haven-pilot.service for details; do not rerun provisioning on this VM.")
         print(f"Haven First Run Process failed: {error}", file=sys.stderr, flush=True)
         sys.exit(1)

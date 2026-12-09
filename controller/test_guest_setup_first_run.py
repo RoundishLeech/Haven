@@ -1,4 +1,5 @@
 import importlib.util
+import io
 import json
 import socket
 import subprocess
@@ -7,6 +8,7 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+from contextlib import redirect_stdout
 
 
 path = Path(__file__).parent.parent / "guest" / "setup-first-run.py"
@@ -16,6 +18,49 @@ spec.loader.exec_module(setup)
 
 
 class FirstRunSetupTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.console = Path(directory.name) / "console"
+        console = patch.object(setup, "CONSOLE", self.console)
+        console.start()
+        self.addCleanup(console.stop)
+
+    def test_stage_reports_progress_to_console_and_journal_until_completed(self):
+        output = io.StringIO()
+        with patch.object(setup.threading, "Event") as event, \
+                patch.object(setup.threading, "Thread") as thread, \
+                patch.object(setup.time, "monotonic", side_effect=[0, 30, 31]), \
+                redirect_stdout(output):
+            event.return_value.wait.side_effect = [False, True]
+            thread.return_value.start.side_effect = lambda: thread.call_args.kwargs["target"]()
+            with setup.stage("Waiting for public DNS"):
+                self.assertNotIn(": complete", self.console.read_text())
+        text = self.console.read_text()
+        self.assertEqual(text, output.getvalue())
+        self.assertIn("Waiting for public DNS: starting.", text)
+        self.assertIn("still working (30s elapsed)", text)
+        self.assertIn("Waiting for public DNS: complete (31s elapsed).", text)
+        self.assertEqual(event.return_value.wait.call_args_list,
+                         [unittest.mock.call(30), unittest.mock.call(30)])
+        event.return_value.set.assert_called_once()
+        thread.return_value.join.assert_called_once()
+
+    def test_failed_stage_stops_heartbeat_and_does_not_log_command_secrets(self):
+        error = subprocess.CalledProcessError(1, ["command", "secret-value"])
+        with patch.object(setup.threading, "Event") as event, \
+                patch.object(setup.threading, "Thread") as thread, \
+                redirect_stdout(io.StringIO()):
+            with self.assertRaises(subprocess.CalledProcessError) as raised:
+                setup.provision("Requesting certificate", unittest.mock.Mock(side_effect=error))
+        self.assertIs(raised.exception, error)
+        text = self.console.read_text()
+        self.assertIn("Requesting certificate: FAILED", text)
+        self.assertNotIn(": complete", text)
+        self.assertNotIn("secret-value", text)
+        event.return_value.set.assert_called_once()
+        thread.return_value.join.assert_called_once()
+
     def test_installs_and_starts_time_sync_before_clock_check(self):
         with patch.object(setup, "run") as run:
             setup.install_packages()
@@ -83,6 +128,9 @@ class FirstRunSetupTests(unittest.TestCase):
             certbot.assert_not_called()
             create.assert_not_called()
             self.assertFalse((root / "os-state/first-run-configured").exists())
+            text = self.console.read_text()
+            self.assertIn("Waiting for public DNS delegation (up to 30 minutes): FAILED", text)
+            self.assertNotIn("Provisioning complete", text)
 
     def test_unsynchronized_clock_stops_startup(self):
         with patch.object(setup, "run", return_value=SimpleNamespace(stdout="no")), \
@@ -195,6 +243,8 @@ class FirstRunSetupTests(unittest.TestCase):
             self.assertTrue(any("haven-first-run" in call.args for call in run.call_args_list))
             self.assertEqual(command.call_count, 2)
             module.initialize.assert_called_once_with(root / "state/claim/claim.sqlite3", Path("/dev/console"))
+            self.assertIn("Verifying trusted HTTPS (up to 2 minutes): complete",
+                          self.console.read_text())
 
     def test_unhealthy_https_never_generates_code(self):
         with tempfile.TemporaryDirectory() as directory:
