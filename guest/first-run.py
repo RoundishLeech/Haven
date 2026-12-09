@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+"""Disposable pilot owner claim. Run behind the Haven HTTPS proxy only."""
+
+import hashlib
+import json
+import os
+import re
+import secrets
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+DB = Path("/state/claim.sqlite3")
+DATA = Path("/sacred")
+FIELDS = ("first_name", "surname", "preferred_first_name", "external_email", "external_mobile")
+LIFETIME = 15 * 60
+MAX_ATTEMPTS = 5
+BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
+BOOTSTRAP_TOKEN = Path("/run/haven-bootstrap/token")
+HOMEPAGE_FLOWS = ("default-provider-authorization-implicit-consent",
+                  "default-provider-invalidation-flow")
+
+
+def digest(salt, code):
+    return hashlib.sha256(salt + code.encode("ascii")).digest()
+
+
+def connect(path=DB):
+    db = sqlite3.connect(path.resolve().as_uri() + "?mode=rw", timeout=10, uri=True)
+    db.execute("PRAGMA synchronous=FULL")
+    return db
+
+
+def initialize(path, console):
+    """Create the claim once, then disclose its code only to the VM console."""
+    os.umask(0o077)
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    os.close(fd)
+    code = f"{secrets.randbelow(100000):05d}"
+    salt = secrets.token_bytes(32)
+    boot_id = BOOT_ID.read_text(encoding="ascii").strip()
+    with connect(path) as db:
+        db.execute("CREATE TABLE claim (status TEXT NOT NULL, salt BLOB NOT NULL, "
+                   "digest BLOB NOT NULL, expires REAL NOT NULL, attempts INTEGER NOT NULL, "
+                   "boot_id TEXT NOT NULL, monotonic_expires REAL NOT NULL)")
+        db.execute("INSERT INTO claim VALUES (?, ?, ?, ?, ?, ?, ?)",
+                   ("open", salt, digest(salt, code), time.time() + LIFETIME, 0,
+                    boot_id, time.monotonic() + LIFETIME))
+    with open(console, "w", encoding="ascii") as output:
+        output.write(f"Haven FirstRun claim code: {code}\n")
+        output.flush()
+
+
+def expired(expires, boot_id, monotonic_expires):
+    return (time.time() >= expires
+            or (BOOT_ID.read_text(encoding="ascii").strip() == boot_id
+                and time.monotonic() >= monotonic_expires))
+
+
+def state(path=DB):
+    with connect(path) as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT status, expires, boot_id, monotonic_expires FROM claim").fetchone()
+        if row is None:
+            raise RuntimeError("claim state is missing")
+        if row[0] == "open" and expired(*row[1:]):
+            db.execute("UPDATE claim SET status = 'expired'")
+            return "expired"
+        if row[0] == "open":
+            boot_id = BOOT_ID.read_text(encoding="ascii").strip()
+            if boot_id != row[2]:
+                db.execute("UPDATE claim SET boot_id = ?, monotonic_expires = ?",
+                           (boot_id, time.monotonic() + max(0, row[1] - time.time())))
+        return row[0]
+
+
+def validate_fields(fields):
+    if set(fields) != set(FIELDS) or any(not isinstance(fields[k], str) for k in FIELDS):
+        raise ValueError("Invalid form.")
+    fields = {k: v.strip() for k, v in fields.items()}
+    if (not fields["first_name"] or not fields["surname"] or not fields["external_email"]
+            or any(len(value) > 200 or any(ord(char) < 32 for char in value)
+                   for value in fields.values())
+            or fields["external_email"].count("@") != 1
+            or any(not part for part in fields["external_email"].split("@"))):
+        raise ValueError("Enter a first name, surname and valid external email.")
+    return fields
+
+
+def validate_credentials(username, password, confirmation):
+    if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.@+-]{0,149}", username)
+            or username.lower() == "akadmin" or len(password) < 12 or len(password) > 200
+            or password != confirmation or any(ord(char) < 32 for char in password)):
+        raise ValueError("Invalid owner credentials.")
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def authentik_request(method, path, token, body=None):
+    request = urllib.request.Request(
+        "http://haven-authentik-server:9000" + path,
+        data=json.dumps(body).encode("utf-8") if body is not None else None,
+        headers={"Authorization": "Bearer " + token, "Content-Type": "application/json",
+                 "Host": "auth." + os.environ["HAVEN_HOSTNAME"],
+                 "X-Forwarded-Proto": "https"},
+        method=method,
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    try:
+        with opener.open(request, timeout=30) as response:
+            content = response.read(1024 * 1024 + 1)
+            if len(content) > 1024 * 1024:
+                raise RuntimeError("Authentik response exceeded the size limit")
+            return json.loads(content) if content else None
+    except urllib.error.HTTPError as error:
+        raise RuntimeError(f"Authentik {method} {path} returned HTTP {error.code}") from error
+    except urllib.error.URLError as error:
+        raise RuntimeError(f"Authentik {method} {path} could not be reached") from error
+
+
+def provision_owner(fields, username, password, token_path=BOOTSTRAP_TOKEN):
+    token = token_path.read_text(encoding="utf-8").strip()
+    if not token:
+        raise RuntimeError("Authentik bootstrap token is missing")
+    groups = authentik_request("GET", "/api/v3/core/groups/?name=authentik%20Admins", token)
+    matches = [group for group in groups["results"]
+               if group["name"] == "authentik Admins" and group["is_superuser"]]
+    if len(matches) != 1:
+        raise RuntimeError("Authentik administrator group was not found uniquely")
+    owner = authentik_request("POST", "/api/v3/core/users/", token, {
+        "username": username, "name": fields["first_name"] + " " + fields["surname"],
+        "email": fields["external_email"], "groups": [matches[0]["pk"]],
+    })
+    user_id = owner["pk"]
+    if not isinstance(user_id, int) or user_id < 1:
+        raise RuntimeError("Authentik returned an invalid owner ID")
+    authentik_request("POST", f"/api/v3/core/users/{user_id}/set_password/", token,
+                      {"password": password})
+    owner = authentik_request("GET", f"/api/v3/core/users/{user_id}/", token)
+    if (owner["username"] != username or not owner["is_active"]
+            or not owner["is_superuser"] or owner["password_device"] is None):
+        raise RuntimeError("Authentik owner verification failed")
+    provision_homepage(token)
+    authentik_request("DELETE", "/api/v3/core/tokens/authentik-bootstrap-token/", token)
+    token_path.unlink()
+
+
+def homepage_resources(token):
+    flows = []
+    for slug in HOMEPAGE_FLOWS:
+        result = authentik_request("GET", "/api/v3/flows/instances/?slug=" + slug, token)
+        matches = [flow for flow in result["results"] if flow["slug"] == slug]
+        if not matches:
+            return None
+        if len(matches) != 1:
+            raise RuntimeError(f"Authentik flow {slug} is not unique")
+        flows.append(matches[0]["pk"])
+    result = authentik_request("GET",
+                               "/api/v3/outposts/instances/?managed__iexact=goauthentik.io%2Foutposts%2Fembedded",
+                               token)
+    matches = [outpost for outpost in result["results"]
+               if outpost["managed"] == "goauthentik.io/outposts/embedded"
+               and outpost["type"] == "proxy"]
+    if not matches:
+        return None
+    if len(matches) != 1:
+        raise RuntimeError("Authentik embedded outpost is not unique")
+    return flows, matches[0]
+
+
+def wait_for_authentik_resources(token_path=BOOTSTRAP_TOKEN, timeout=300):
+    token = token_path.read_text(encoding="utf-8").strip()
+    if not token:
+        raise RuntimeError("Authentik bootstrap token is missing")
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if homepage_resources(token) is not None:
+            return
+        time.sleep(2)
+    raise RuntimeError("Authentik Homepage flows and embedded outpost did not become ready")
+
+
+def provision_homepage(token):
+    resources = homepage_resources(token)
+    if resources is None:
+        raise RuntimeError("Authentik Homepage flows or embedded outpost are not ready")
+    flows, outpost = resources
+    provider = authentik_request("POST", "/api/v3/providers/proxy/", token, {
+        "name": "Haven Homepage", "mode": "forward_single",
+        "external_host": "https://" + os.environ["HAVEN_HOSTNAME"],
+        "authorization_flow": flows[0], "invalidation_flow": flows[1],
+    })
+    provider_id = provider["pk"]
+    if not isinstance(provider_id, int) or provider_id < 1:
+        raise RuntimeError("Authentik returned an invalid Homepage provider ID")
+    authentik_request("POST", "/api/v3/core/applications/", token, {
+        "name": "Haven Homepage", "slug": "haven-homepage", "provider": provider_id,
+    })
+    config = outpost["config"]
+    config["authentik_host"] = "https://auth." + os.environ["HAVEN_HOSTNAME"]
+    authentik_request("PATCH", "/api/v3/outposts/instances/" + str(outpost["pk"]) + "/", token, {
+        "type": "proxy", "providers": outpost["providers"] + [provider_id], "config": config,
+    })
+
+
+def claim(code, fields, username, password, confirmation, path=DB, data=DATA):
+    fields = validate_fields(fields)
+    validate_credentials(username, password, confirmation)
+    with connect(path) as db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT status, salt, digest, expires, attempts, boot_id, "
+                         "monotonic_expires FROM claim").fetchone()
+        if not row:
+            raise RuntimeError("claim state is missing")
+        status, salt, expected, expires, attempts, boot_id, monotonic_expires = row
+        if status != "open":
+            return "unavailable"
+        if expired(expires, boot_id, monotonic_expires):
+            db.execute("UPDATE claim SET status = 'expired'")
+            return "unavailable"
+        valid = len(code) == 5 and code.isascii() and code.isdigit()
+        if not valid or not secrets.compare_digest(digest(salt, code), expected):
+            attempts += 1
+            db.execute("UPDATE claim SET attempts = ?, status = ?",
+                       (attempts, "locked" if attempts >= MAX_ATTEMPTS else "open"))
+            return "incorrect"
+        # Consume the claim before any writes: interrupted setup cannot be repeated.
+        db.execute("UPDATE claim SET status = 'processing'")
+    stage = "owner data"
+    try:
+        create_owner_data(data, fields)
+        stage = "Authentik account"
+        provision_owner(fields, username, password)
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.CalledProcessError) as error:
+        with connect(path) as db:
+            db.execute("UPDATE claim SET status = 'failed'")
+        detail = str(error) if isinstance(error, RuntimeError) else type(error).__name__
+        print(f"FirstRun {stage} failed: {detail}", file=sys.stderr, flush=True)
+        raise RuntimeError("Owner provisioning failed; rebuild the disposable VM") from error
+    with connect(path) as db:
+        db.execute("UPDATE claim SET status = 'completed'")
+    write_completed(path.parent)
+    return "completed"
+
+
+def write_completed(directory):
+    path = directory / "complete.html"
+    if path.exists():
+        return
+    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as file:
+        os.fchmod(file.fileno(), 0o644)
+        file.write("<!doctype html><title>Haven</title><h1>FirstRun complete</h1>\n")
+
+
+def create_owner_data(data, fields):
+    os.umask(0o077)
+    destination = data / "first-run"
+    destination.mkdir(mode=0o700)
+    with (destination / "owner.json").open("x", encoding="utf-8") as file:
+        json.dump(fields, file, ensure_ascii=True)
+        file.write("\n")
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "",
+                    "-f", str(destination / "ssh-key")],
+                   check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    subprocess.run([
+        "openssl", "req", "-x509", "-newkey", "ec",
+        "-pkeyopt", "ec_paramgen_curve:prime256v1", "-noenc",
+        "-keyout", str(destination / "personal-ca.key"),
+        "-out", str(destination / "personal-ca.crt"),
+        "-days", "365", "-subj", "/CN=Haven Pilot Personal CA",
+        "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
+        "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+    ], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    for path in (destination / "owner.json", destination / "ssh-key", destination / "ssh-key.pub",
+                 destination / "personal-ca.key", destination / "personal-ca.crt", destination, data):
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "Haven"
+    sys_version = ""
+
+    def log_message(self, format, *args):
+        pass  # Request paths and form data must not enter access logs.
+
+    def respond(self, status, body):
+        content = body.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(content)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Security-Policy", "default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+        self.end_headers()
+        self.wfile.write(content)
+
+    def valid_host(self):
+        return self.headers.get("Host", "").lower() in (self.server.hostname, self.server.hostname + ":443")
+
+    def do_GET(self):
+        if not self.valid_host():
+            return self.respond(400, "Invalid host.")
+        if self.path == "/health":
+            return self.respond(200, "ok")
+        if self.path != "/":
+            return self.respond(404, "Not found.")
+        try:
+            claim_state = state()
+        except (OSError, sqlite3.Error, RuntimeError):
+            return self.respond(503, "FirstRun is not ready.")
+        if claim_state != "open":
+            return self.respond(410, "FirstRun is unavailable. Rebuild the pilot if setup did not complete.")
+        self.respond(200, """<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Haven FirstRun</title><h1>Haven FirstRun</h1>
+<p>Pilot only: enter disposable test details. The disks are not encrypted.</p>
+<form method="post" action="/">
+<p><label>Console claim code <input name="code" inputmode="numeric" pattern="[0-9]{5}" maxlength="5" required></label></p>
+<p><label>First name <input name="first_name" maxlength="200" required></label></p>
+<p><label>Surname <input name="surname" maxlength="200" required></label></p>
+<p><label>Preferred first name <input name="preferred_first_name" maxlength="200"></label></p>
+<p><label>External email <input name="external_email" type="email" maxlength="200" required></label></p>
+<p><label>External mobile <input name="external_mobile" maxlength="200"></label></p>
+<p><label>Username <input name="username" maxlength="150" required autocomplete="username"></label></p>
+<p>Use at least 12 characters for the password.</p>
+<p><label>Password <input name="password" type="password" minlength="12" maxlength="200" required autocomplete="new-password"></label></p>
+<p><label>Confirm password <input name="confirmation" type="password" minlength="12" maxlength="200" required autocomplete="new-password"></label></p>
+<button type="submit">Complete FirstRun</button></form></html>""")
+
+    def do_POST(self):
+        if (not self.valid_host() or self.path != "/"
+                or self.headers.get("Origin") != "https://" + self.server.hostname
+                or self.headers.get_content_type() != "application/x-www-form-urlencoded"):
+            return self.respond(400, "Invalid request.")
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+            if length < 1 or length > 8192:
+                raise ValueError("Invalid form.")
+            raw = self.rfile.read(length).decode("utf-8")
+            form = urllib.parse.parse_qs(raw, keep_blank_values=True, strict_parsing=True, max_num_fields=9)
+            if set(form) != set(FIELDS) | {"code", "username", "password", "confirmation"} or any(len(values) != 1 for values in form.values()):
+                raise ValueError("Invalid form.")
+            result = claim(form["code"][0], {key: form[key][0] for key in FIELDS},
+                           form["username"][0], form["password"][0], form["confirmation"][0])
+        except (UnicodeError, ValueError):
+            return self.respond(400, "Invalid form. Check the fields and try again.")
+        except (OSError, sqlite3.Error, KeyError, TypeError, RuntimeError, subprocess.CalledProcessError):
+            print("FirstRun failed; inspect the guest and rebuild the disposable VM.", file=sys.stderr, flush=True)
+            return self.respond(500, "FirstRun failed. Inspect the guest and rebuild the disposable VM.")
+        if result == "incorrect":
+            return self.respond(403, "Incorrect code. Five incorrect attempts lock FirstRun.")
+        if result == "unavailable":
+            return self.respond(410, "FirstRun is unavailable. Rebuild the pilot.")
+        self.respond(200, '<!doctype html><html lang="en"><meta charset="utf-8">'
+                     '<title>Haven FirstRun complete</title><h1>FirstRun complete</h1>'
+                     '<p>Your Haven owner account is ready.</p>'
+                     '<p><a href="/">Open Homepage and sign in</a></p></html>')
+        self.wfile.flush()
+        threading.Thread(target=self.server.shutdown, daemon=True).start()
+
+
+class ClaimServer(HTTPServer):
+    def get_request(self):
+        connection, address = super().get_request()
+        connection.settimeout(15)
+        return connection, address
+
+
+def main():
+    if len(sys.argv) == 4 and sys.argv[1] == "--initialize":
+        initialize(Path(sys.argv[2]), Path(sys.argv[3]))
+    elif sys.argv[1:] == ["--wait-authentik"]:
+        wait_for_authentik_resources()
+    elif not sys.argv[1:]:
+        hostname = os.environ["HAVEN_HOSTNAME"]
+        server = ClaimServer(("0.0.0.0", 8080), Handler)
+        server.hostname = hostname
+        server.serve_forever()
+    else:
+        raise RuntimeError("invalid arguments")
+
+
+if __name__ == "__main__":
+    main()

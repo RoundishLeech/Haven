@@ -54,6 +54,70 @@ The sign-up site is outside the Haven and provides configuration to provisioning
 - **Bootstrap disk:** An unencrypted disk holds the minimum state needed to start ingress, authentication, and the unlock interface while user data is locked. It is sensitive even without user documents: identity databases and sessions, TLS keys, service credentials, configuration, logs, images and writable layers may reside there.
 - **User data disks:** Separate encrypted disks hold user data and application persistence. Storage-dependent applications must not start or write to fallback paths until the correct disks are unlocked and mounted. LUKS2/dm-crypt is a candidate, not a selected implementation.
 
+## Container storage and service layout
+
+Guest application and infrastructure services are deployed as containers. Docker is the selected runtime for the pilot; the host OS still supplies the runtime, mount management and other essential host tooling. The pilot uses unencrypted bootstrap and user disks and is limited to disposable test data. Encrypting the user disk and unlocking it are later goals, not pilot capabilities.
+
+The design separates services by when their storage is available:
+
+```text
+/srv/haven/
+├── bootstrap/                    Unencrypted bootstrap disk
+│   ├── runtime/
+│   │   ├── docker/               Docker data-root
+│   │   └── containerd/           containerd image/snapshot storage
+│   ├── config/                   Bootstrap stack and non-secret configuration
+│   ├── secrets/                  Bootstrap service credentials and TLS keys
+│   └── state/                    Bootstrap service and identity state
+└── sacred/                       User disk; encrypted in the target design
+    ├── config/                   User stack and non-secret configuration
+    ├── secrets/                  User-service secrets
+    ├── state/                    User-service persistent state
+    └── files/                    User files
+```
+
+This is the agreed layout and startup boundary, not a claim that all directories or services have been implemented. The pilot initializer mounts the disks at `bootstrap` and `sacred`, installs the Docker runtime on the bootstrap disk, and deploys the pilot First Run and identity containers.
+
+Bootstrap services and their required Compose files, configuration, secrets and persistent state must be available before user-disk unlock. User services can keep their Compose files, configuration, secrets and state on the user disk and start only after it is unlocked and verified. A service's files can be moved between the two layouts as its security or availability needs change, but moving required bootstrap state to the user disk makes that service unavailable until unlock.
+
+Docker and containerd storage belong on the bootstrap disk, configured before the runtime starts or pulls images. Docker `data-root` alone may not relocate containerd image and snapshot storage; configure and verify the paths for the selected runtime. User data must use explicit mounts from the user disk, not default Docker volumes or container writable layers. The bootstrap mount must be verified before starting the runtime, and user mounts before starting dependent services; automatic container restarts must not bypass those checks or write to fallback directories.
+
+Both disks may contain sensitive material: `.env` files, credentials, identity state, TLS keys, logs and container metadata need restricted access and protected backups. Runtime images and caches are distinct from state needed for recovery. Encrypting files only provides at-rest protection if their keys are protected separately; placing the key beside the data does not achieve that separation.
+
+## Pilot networking, naming and first run
+
+The pilot uses a single shared Docker bridge network for NGINX, Authentik, FirstRun and future application containers. Only NGINX publishes host ports. Containers on the shared network can communicate directly, including with databases; this is not a database isolation boundary. NGINX uses Docker's network DNS and dynamic upstream resolution for FirstRun. Authentik's unconfigured setup interface and the `auth` and `files` routes are not publicly exposed. Application routes and Authentik-protected access are not implemented.
+
+The operator controls `hvn.nz` in Azure DNS. The operator-side controller coordinates DNS updates through Azure's API using narrowly scoped credentials supplied locally; Azure credentials are not placed in guest user-data. The controller's Voyager status exposes VM IP addresses, and its create operation uses local `.env` Azure configuration to create IPv4 records. This Azure integration has not yet been verified against the live account. Publish only address families whose connectivity and security are verified.
+
+```text
+Operator controller                       New Haven VM
+  |-- accept final Haven name                  |
+  |-- Voyager: create VM with hostname ------->|
+  |-- wait for allocated IP                    |-- initialize guest
+  |-- Azure: base, auth and files DNS records   |-- wait for correct DNS
+  |-- report DNS configured and HTTPS URL      |-- generate local ACME/TLS keys
+                                              |-- HTTP-01 on port 80
+                                              |-- obtain Let's Encrypt certificate
+  User -- HTTPS + console claim code --------> NGINX -> FirstRun
+                                              |-- owner and secret setup
+                                              |-- disable FirstRun on completion
+```
+
+The final Haven name is collected by the controller before creating the VM and passed as non-secret user-data; no temporary hostname or controller-to-FirstRun webhook is required. FirstRun collects first name, surname, preferred first name, external email and external mobile, and handles first-provisioning secret generation and storage, not hostname selection. The pilot uses disposable test data because its disks are unencrypted.
+
+The pilot claim uses a cryptographically random five-digit, single-use code generated on the guest and displayed only on its restricted VM console, not in user-data or general logs. It expires 15 minutes after the HTTPS UI is ready and locks after five incorrect attempts; expiry and lockout survive restarts and require a fresh deployment. This short code is a temporary workaround, not a substitute for Authentik-based validation in the longer term. FirstRun is a guest container, not the public sign-up or commerce site; it stops after successful completion and the proxy serves a static completion page.
+
+After a successful pilot claim, FirstRun saves the test owner details and generates a disposable SSH keypair and a local, self-signed X.509 CA keypair for the owner's future personal certificates. Public trust and a dedicated CA service such as step-ca are not required for this personal CA. Authentik is configured separately; its unconfigured setup interface is not exposed publicly, and a successful claim does not imply an Authentik owner account exists. Key access through the UI, redundancy and recovery are not implemented. Keys stay out of user-data and logs. These are separate from the publicly trusted ingress ACME and TLS keys.
+
+The pilot pins Authentik 2026.11.0, NGINX 1.30, PostgreSQL 16 and the FirstRun Python base image by digest. Host packages and packages installed inside the FirstRun image are not pinned.
+
+For a selected Haven name `havenname`, the final base hostname is `havenname.hvn.nz`. Applications can have dedicated hostnames such as `auth.havenname.hvn.nz` and `files.havenname.hvn.nz`; initial TLS coverage includes the base hostname and those two names as certificate subject alternative names. Further applications may require their own hostnames and corresponding DNS and certificate coverage.
+
+Let's Encrypt supplies certificates. The controller passes the configurable, non-secret ACME contact (default `hosting@hvn.nz`) to the guest. After the controller creates DNS records for the allocated IP, the guest waits for the expected DNS resolution and performs HTTP-01 validation on port 80 through NGINX. ACME account and TLS private keys are generated and retained on the guest; neither Azure credentials nor private keys are passed between the guest and controller. The claim code is generated only after the guest verifies trusted HTTPS locally. A systemd timer checks certificate renewal and reloads NGINX. The combined flow has not been live-tested on Voyager or Azure.
+
+The controller reports DNS configuration and the intended HTTPS URL separately from guest readiness: a created VM or DNS record does not establish successful TLS issuance or FirstRun availability. For the pilot, the operator checks the URL and guest logs; automated guest readiness notification is deferred.
+
 ## Unlock and startup
 
 ```mermaid

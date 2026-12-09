@@ -1,8 +1,16 @@
 # Provisioning a Haven on Debian
 
-This document is an initial design, not an installation guide. It describes one possible provider-specific provisioning path on a vanilla Debian host with administrative scripting access. Nothing here is implemented or a final platform choice. In particular, a standard Debian installation is not an immutable Haven guest image.
+This document is an initial design, not an installation guide. It describes one possible provider-specific provisioning path on a vanilla Debian host with administrative scripting access. The guest deployment is not implemented. In particular, a standard Debian installation is not an immutable Haven guest image.
 
 For the guest's proposed three-disk bootstrap architecture, see the [architecture and unlock diagrams](architecture.md). For shared infrastructure, see the [hosting provider environment](hosting-provider.md). Outstanding work and decisions are tracked in [GitHub Issues](https://github.com/RoundishLeech/Haven/issues).
+
+## Voyager pilot observations
+
+On 2026-11-28, operator-run authenticated requests listed an Auckland location, Debian 13 image version 59 and project-specific plans. The image was visible, not deprecated, reported SSH-key support and listed cloud-init version v2. Memory - Small (plan 39) listed Debian 13 and Auckland, with 2 vCPUs, 8 GiB RAM and a 50 GiB OS disk; its enabled additional-disk count limit was seven. The additional-disk offer 1 listed that plan and location. The offer's reported 20 GiB maximum was disabled, not an enforced limit.
+
+The operator selected a prototype configuration with a 50 GB bootstrap disk and a 20 GB user-data disk, and reported prices of $36.96/month for the server and $13.30/month for the two disks, before 15% tax. These are point-in-time quotes, not guarantees of billing or proof that stopping the VM stops charges. All pilot disks are unencrypted and must contain only test data.
+
+The operator's unauthenticated `/auth` request returned 401, and authenticated project and catalog requests succeeded from their browser. The general `/plans` endpoint returned 403; the project-specific plans endpoint succeeded. The controller environment could not resolve the API hostname, so these results were not independently reproduced there. Catalog entries do not establish successful provisioning, disk persistence or device mapping. The [pilot controller](../controller/README.md) includes a read-only preflight and an experimental, unverified create operation.
 
 ## Boundaries and prerequisites
 
