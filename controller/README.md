@@ -1,6 +1,6 @@
 # Pilot controller
 
-This Python 3 standard-library CLI validates a non-secret request and uses Voyager to inspect, create and delete a pilot VM. It does not use a local controller inventory. Create sends non-secret cloud-init user data to initialize the guest disks, install Docker and run the guest First Run Process. The controller also creates Azure DNS records. Only guest storage initialization has been exercised on Voyager; the combined deployment and Azure DNS have not been live-tested.
+This Python 3 standard-library CLI validates a non-secret request and uses Voyager to inspect, create and delete a pilot VM. It does not use a local controller inventory. Create sends a small non-secret cloud-init bootstrap that downloads a checksummed guest release to initialize the disks, install Docker and run the guest First Run Process. The controller also creates Azure DNS records. The release-download bootstrap has not been live-tested on Voyager.
 
 The pilot disks are unencrypted: **use disposable test data only**. A VM may incur charges, and deleting it may delete its disks and data. Before creating or deleting anything, check pricing, quotas, firewall and network exposure, and the intended SSH key.
 
@@ -9,6 +9,8 @@ The pilot disks are unencrypted: **use disposable test data only**. A VM may inc
 Keep the existing non-secret request JSON, or copy `example-request.json` to a secure operator machine and replace its placeholder project and SSH key IDs. Its hostname is the default for the create prompt and the default target for status and delete. The plan, location, image and disk offer IDs are examples, not permanent defaults. Never put credentials or other secrets in the request.
 
 The optional non-secret `acme_email` field defaults to `hosting@hvn.nz` and is included in guest first-boot configuration.
+
+Create requires `guest_bundle` with `url` and `sha256` fields. Use the versioned public GitHub Release asset URL and its independently checked, 64-character lowercase SHA-256. Replace the example request's release placeholders before creating a VM. URLs must use HTTPS and cannot contain credentials or fragments; HTTPS redirects are supported for GitHub's asset hosting. Older requests without `guest_bundle` remain usable for validate, preflight, status and delete, but cannot create a VM. The controller validates the settings before reading credentials; it does not fetch the asset or establish its availability before the billable create.
 
 Fresh first boots record both disk UUIDs. First Run provisioning and its service verify both mounts and are stopped by systemd if either mount or Docker stops.
 
@@ -20,6 +22,26 @@ python3 controller/haven.py preflight request.json --env-file .env
 ```
 
 Preflight checks project access, plan, visible location, Debian 13 image compatibility and additional-disk offers. Catalog availability does not guarantee provisioning. An HTTP 403 is an authorization failure, not an empty catalog. Credentials are sent to the fixed Voyager HTTPS origin; redirects are not followed.
+
+## Guest release packaging
+
+From a checkout of the exact source commit to release, with no guest edits, run:
+
+```sh
+python3 tools/build-release.py
+(cd dist && sha256sum --check haven-guest.tar.gz.sha256)
+gh release create TAG dist/haven-guest.tar.gz dist/haven-guest.tar.gz.sha256 \
+  --target COMMIT_SHA --prerelease --title "Haven guest pilot" \
+  --notes "Guest provisioning bundle from COMMIT_SHA; disposable unencrypted pilot only."
+```
+
+Replace `TAG` with a new versioned tag and `COMMIT_SHA` with the full source commit ID. Publishing requires repository write access. The builder uses Python 3 and Git, packages only Git-tracked files under `guest/`, and normalizes archive order, ownership, permissions and timestamps, including the gzip header. It reads tracked files from the working tree; commit guest changes before publishing. Repeating the build from the same contents produces the same archive and checksum. It does not build or bundle container images; the guest still pulls those separately.
+
+The archive and checksum are public release assets. Set `guest_bundle.url` to `https://github.com/RoundishLeech/Haven/releases/download/TAG/haven-guest.tar.gz` and copy the verified hash into `guest_bundle.sha256`. Do not use a moving `latest` URL. A checksum supplied alongside a bundle is not a signature: the operator must trust the source and verify the selected hash. There is no signed-update mechanism.
+
+The cloud-init payload contains only the bootstrap script and non-secret bundle, disk and instance settings; the controller rejects payloads of 16 KiB or more. The bootstrap relies on the Debian image's Python 3 and trusted CA certificates, downloads into a temporary directory with up to three attempts and a 60-second socket timeout, and refuses non-HTTPS redirects. It checks the complete archive's SHA-256 **before extraction or any provisioning script runs**, rejects archive traversal and link entries, and requires the existing provisioning files.
+
+After verification it installs the guest files, installs `haven-first-boot.service`, runs storage initialization and runtime setup in that order, reloads systemd, then queues First Run without waiting. Existing provisioning files or `/var/lib/haven/bundle-install-attempted` block another installation. A failed bootstrap returns nonzero and reports the failure in cloud-init output; do not remove its marker to retry. Inspect the failure and rebuild a fresh disposable VM.
 
 ## Inspect and create
 

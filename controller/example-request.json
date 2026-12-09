@@ -3,6 +3,10 @@
   "provider": "voyager",
   "hostname": "haven1.hvn.nz",
   "acme_email": "hosting@hvn.nz",
+  "guest_bundle": {
+    "url": "https://github.com/RoundishLeech/Haven/releases/download/REPLACE_WITH_TAG/haven-guest.tar.gz",
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000"
+  },
   "project_id": 1,
   "plan_id": 39,
   "location_id": 1,

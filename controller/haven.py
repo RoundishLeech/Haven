@@ -35,8 +35,9 @@ def exact_fields(value, fields, name):
 def validate_request(value):
     fields = ("version", "provider", "hostname", "project_id", "plan_id",
               "location_id", "os_image_version_id", "ssh_key_ids", "disks")
-    if not isinstance(value, dict) or set(value) not in (set(fields), set(fields) | {"acme_email"}):
-        raise ControllerError("request must contain the required fields and optional acme_email")
+    if (not isinstance(value, dict) or not set(fields).issubset(value)
+            or set(value) - set(fields) - {"acme_email", "guest_bundle"}):
+        raise ControllerError("request must contain the required fields and optional acme_email, guest_bundle")
     if type(value["version"]) is not int or value["version"] != 1:
         raise ControllerError("version must be 1")
     if value["provider"] != "voyager":
@@ -66,44 +67,61 @@ def validate_request(value):
         exact_fields(disk, ("size_gib", "offer_id"), f"disks.{name}")
         positive_integer(disk["size_gib"], f"disks.{name}.size_gib")
         positive_integer(disk["offer_id"], f"disks.{name}.offer_id")
+    if "guest_bundle" in value:
+        validate_bundle(value["guest_bundle"])
     return value
 
 
-def first_boot_user_data(request):
-    guest = Path(__file__).resolve().parent.parent / "guest"
+def validate_bundle(bundle):
+    exact_fields(bundle, ("url", "sha256"), "guest_bundle")
+    url = bundle["url"]
+    if (not isinstance(url, str) or len(url) > 2048
+            or any(ord(char) <= 32 or ord(char) >= 127 for char in url)):
+        raise ControllerError("guest_bundle.url must be an ASCII HTTPS URL of at most 2048 characters")
     try:
-        scripts = {name: (guest / name).read_text(encoding="utf-8")
-                   for name in ("init-storage.py", "setup-runtime.py",
-                                "setup-first-run.py", "first-run.py")}
-        first_boot_unit = (guest / "haven-first-boot.service").read_text(encoding="utf-8")
+        parsed = urllib.parse.urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        raise ControllerError("guest_bundle.url is invalid") from None
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
+            or parsed.password is not None or parsed.fragment or port == 0):
+        raise ControllerError("guest_bundle.url must be HTTPS without credentials or a fragment")
+    if not isinstance(bundle["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", bundle["sha256"]):
+        raise ControllerError("guest_bundle.sha256 must be 64 lowercase hexadecimal characters")
+
+
+def first_boot_user_data(request):
+    if "guest_bundle" not in request:
+        raise ControllerError("create requires guest_bundle with a release URL and SHA-256")
+    validate_bundle(request["guest_bundle"])
+    bootstrap = Path(__file__).resolve().parent.parent / "guest" / "bootstrap.py"
+    try:
+        script = bootstrap.read_text(encoding="utf-8")
     except (OSError, UnicodeError):
-        raise ControllerError("could not read guest provisioning scripts; no create request sent") from None
-    if any(not script.startswith("#!/usr/bin/env python3\n") for script in scripts.values()):
-        raise ControllerError("invalid guest provisioning script; no create request sent")
-    bootstrap_size = request["disks"]["bootstrap"]["size_gib"]
-    sacred_size = request["disks"]["sacred"]["size_gib"]
+        raise ControllerError("could not read guest bootstrap; no create request sent") from None
+    if not script.startswith("#!/usr/bin/env python3\n"):
+        raise ControllerError("invalid guest bootstrap; no create request sent")
     config = {
         "write_files": [{
-            "path": f"/usr/local/lib/haven/{name}",
+            "path": "/usr/local/sbin/haven-bootstrap.py",
             "permissions": "0755",
             "content": script,
-        } for name, script in scripts.items()] + [{
-            "path": "/etc/systemd/system/haven-first-boot.service",
+        }, {
+            "path": "/etc/haven/bootstrap.json",
             "permissions": "0644",
-            "content": first_boot_unit,
+            "content": json.dumps({"guest_bundle": request["guest_bundle"], "disks": request["disks"]}) + "\n",
         }, {
             "path": "/etc/haven/instance.json",
             "permissions": "0644",
             "content": json.dumps({"hostname": request["hostname"],
                                    "acme_email": request.get("acme_email", "hosting@hvn.nz")}) + "\n",
         }],
-        "runcmd": [["/bin/sh", "-ec",
-                    f"/usr/bin/python3 /usr/local/lib/haven/init-storage.py {bootstrap_size} {sacred_size}"
-                    " && /usr/bin/python3 /usr/local/lib/haven/setup-runtime.py"
-                    " && /bin/systemctl daemon-reload"
-                    " && /bin/systemctl start --no-block haven-first-boot.service"]],
+        "runcmd": [["/usr/bin/python3", "/usr/local/sbin/haven-bootstrap.py"]],
     }
-    return "#cloud-config\n" + json.dumps(config, ensure_ascii=True) + "\n"
+    user_data = "#cloud-config\n" + json.dumps(config, ensure_ascii=True) + "\n"
+    if len(user_data.encode("utf-8")) >= 16384:
+        raise ControllerError("bootstrap user data must be smaller than 16 KiB; no create request sent")
+    return user_data
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -612,6 +630,8 @@ def main(argv=None):
                 raise ControllerError("request must contain a hostname")
             request["hostname"] = pilot_hostname(args.hostname)
         request = validate_request(request)
+        if args.command == "create":
+            first_boot_user_data(request)
         if args.command == "preflight":
             preflight(request, VoyagerClient(read_token(args.env_file)))
             print("Catalog preflight passed. No resources were created.")
