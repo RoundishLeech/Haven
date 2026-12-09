@@ -50,6 +50,10 @@ class FirstRunSetupTests(unittest.TestCase):
             self.assertEqual((root / "bootstrap/secrets/authentik.env").stat().st_mode & 0o077, 0)
             self.assertTrue((root / "bootstrap/secrets/first-run/token").is_file())
             self.assertFalse((root / "bootstrap/secrets/authentik-worker.env").exists())
+            self.assertEqual((root / "bootstrap/config/homepage/services.yaml").read_text(), "[]\n")
+            homepage = next(call for call in run.call_args_list if "haven-homepage" in call.args)
+            self.assertIn(setup.HOMEPAGE, homepage.args)
+            self.assertNotIn("-p", homepage.args)
 
     def test_dns_failure_cleans_up_acme_and_does_not_create_services(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -139,6 +143,7 @@ class FirstRunSetupTests(unittest.TestCase):
                     patch.object(setup, "verify_disks"), patch.object(setup, "wait_for_clock"), patch.object(setup, "instance",
                                                                      return_value=("example.hvn.nz", "a@b.nz")), \
                     patch.object(setup, "wait_for_authentik"), \
+                    patch.object(setup, "wait_for_homepage"), \
                     patch.object(setup, "claim_module", return_value=module), \
                     patch.object(setup, "run") as run, patch.object(setup.subprocess, "run", command):
                 setup.start()
@@ -157,6 +162,7 @@ class FirstRunSetupTests(unittest.TestCase):
                     patch.object(setup, "verify_disks"), patch.object(setup, "wait_for_clock"), patch.object(setup, "instance",
                                                                      return_value=("example.hvn.nz", "a@b.nz")), \
                     patch.object(setup, "wait_for_authentik"), \
+                    patch.object(setup, "wait_for_homepage"), \
                     patch.object(setup, "claim_module", return_value=module), \
                     patch.object(setup, "run"), patch.object(setup.subprocess, "run", side_effect=probe), \
                     patch.object(setup.time, "sleep"):
@@ -176,6 +182,7 @@ class FirstRunSetupTests(unittest.TestCase):
                     patch.object(setup, "verify_disks"), patch.object(setup, "wait_for_clock"), patch.object(setup, "instance",
                                                                      return_value=("example.hvn.nz", "a@b.nz")), \
                     patch.object(setup, "wait_for_authentik"), \
+                    patch.object(setup, "wait_for_homepage"), \
                     patch.object(setup, "claim_module", return_value=module), \
                     patch.object(setup, "run") as run, \
                     patch.object(setup.subprocess, "run", return_value=SimpleNamespace(returncode=0)):
@@ -191,6 +198,11 @@ class FirstRunSetupTests(unittest.TestCase):
                 patch.object(setup.time, "sleep") as sleep:
             setup.wait_for_authentik()
         sleep.assert_called_once_with(2)
+
+    def test_homepage_failure_stops_startup(self):
+        with patch.object(setup, "run", return_value=SimpleNamespace(stdout="exited unhealthy")):
+            with self.assertRaisesRegex(RuntimeError, "Homepage exited"):
+                setup.wait_for_homepage()
 
     def test_bootstrap_worker_is_replaced_without_bootstrap_secrets(self):
         with tempfile.TemporaryDirectory() as directory:

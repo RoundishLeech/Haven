@@ -24,6 +24,8 @@ LIFETIME = 15 * 60
 MAX_ATTEMPTS = 5
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 BOOTSTRAP_TOKEN = Path("/run/haven-bootstrap/token")
+HOMEPAGE_FLOWS = ("default-provider-authorization-implicit-consent",
+                  "default-provider-invalidation-flow")
 
 
 def digest(salt, code):
@@ -148,8 +150,67 @@ def provision_owner(fields, username, password, token_path=BOOTSTRAP_TOKEN):
     if (owner["username"] != username or not owner["is_active"]
             or not owner["is_superuser"] or owner["password_device"] is None):
         raise RuntimeError("Authentik owner verification failed")
+    provision_homepage(token)
     authentik_request("DELETE", "/api/v3/core/tokens/authentik-bootstrap-token/", token)
     token_path.unlink()
+
+
+def homepage_resources(token):
+    flows = []
+    for slug in HOMEPAGE_FLOWS:
+        result = authentik_request("GET", "/api/v3/flows/instances/?slug=" + slug, token)
+        matches = [flow for flow in result["results"] if flow["slug"] == slug]
+        if not matches:
+            return None
+        if len(matches) != 1:
+            raise RuntimeError(f"Authentik flow {slug} is not unique")
+        flows.append(matches[0]["pk"])
+    result = authentik_request("GET",
+                               "/api/v3/outposts/instances/?managed__iexact=goauthentik.io%2Foutposts%2Fembedded",
+                               token)
+    matches = [outpost for outpost in result["results"]
+               if outpost["managed"] == "goauthentik.io/outposts/embedded"
+               and outpost["type"] == "proxy"]
+    if not matches:
+        return None
+    if len(matches) != 1:
+        raise RuntimeError("Authentik embedded outpost is not unique")
+    return flows, matches[0]
+
+
+def wait_for_authentik_resources(token_path=BOOTSTRAP_TOKEN, timeout=300):
+    token = token_path.read_text(encoding="utf-8").strip()
+    if not token:
+        raise RuntimeError("Authentik bootstrap token is missing")
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if homepage_resources(token) is not None:
+            return
+        time.sleep(2)
+    raise RuntimeError("Authentik Homepage flows and embedded outpost did not become ready")
+
+
+def provision_homepage(token):
+    resources = homepage_resources(token)
+    if resources is None:
+        raise RuntimeError("Authentik Homepage flows or embedded outpost are not ready")
+    flows, outpost = resources
+    provider = authentik_request("POST", "/api/v3/providers/proxy/", token, {
+        "name": "Haven Homepage", "mode": "forward_single",
+        "external_host": "https://" + os.environ["HAVEN_HOSTNAME"],
+        "authorization_flow": flows[0], "invalidation_flow": flows[1],
+    })
+    provider_id = provider["pk"]
+    if not isinstance(provider_id, int) or provider_id < 1:
+        raise RuntimeError("Authentik returned an invalid Homepage provider ID")
+    authentik_request("POST", "/api/v3/core/applications/", token, {
+        "name": "Haven Homepage", "slug": "haven-homepage", "provider": provider_id,
+    })
+    config = outpost["config"]
+    config["authentik_host"] = "https://auth." + os.environ["HAVEN_HOSTNAME"]
+    authentik_request("PATCH", "/api/v3/outposts/instances/" + str(outpost["pk"]) + "/", token, {
+        "type": "proxy", "providers": outpost["providers"] + [provider_id], "config": config,
+    })
 
 
 def claim(code, fields, username, password, confirmation, path=DB, data=DATA):
@@ -305,11 +366,10 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(403, "Incorrect code. Five incorrect attempts lock FirstRun.")
         if result == "unavailable":
             return self.respond(410, "FirstRun is unavailable. Rebuild the pilot.")
-        self.send_response(303)
-        self.send_header("Location", "https://auth." + self.server.hostname + "/")
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Length", "0")
-        self.end_headers()
+        self.respond(200, '<!doctype html><html lang="en"><meta charset="utf-8">'
+                     '<title>Haven FirstRun complete</title><h1>FirstRun complete</h1>'
+                     '<p>Your Haven owner account is ready.</p>'
+                     '<p><a href="/">Open Homepage and sign in</a></p></html>')
         self.wfile.flush()
         threading.Thread(target=self.server.shutdown, daemon=True).start()
 
@@ -324,6 +384,8 @@ class ClaimServer(HTTPServer):
 def main():
     if len(sys.argv) == 4 and sys.argv[1] == "--initialize":
         initialize(Path(sys.argv[2]), Path(sys.argv[3]))
+    elif sys.argv[1:] == ["--wait-authentik"]:
+        wait_for_authentik_resources()
     elif not sys.argv[1:]:
         hostname = os.environ["HAVEN_HOSTNAME"]
         server = ClaimServer(("0.0.0.0", 8080), Handler)

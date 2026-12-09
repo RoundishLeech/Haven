@@ -66,39 +66,24 @@ class ContainerIntegrationTests(unittest.TestCase):
             webroot.chmod(0o755)
             (challenge / "token").write_text("challenge")
             self.command("docker", "run", "-d", "--name", nginx, "--network", network,
-                         "-p", "127.0.0.1::80", "-p", "127.0.0.1::443",
                          "--mount", setup.mount(root / "nginx.conf", "/etc/nginx/nginx.conf", True),
                          "--mount", setup.mount(webroot, "/var/www/acme", True),
                          "--mount", setup.mount(state, "/var/www/claim", True),
                          "--mount", setup.mount(root / "letsencrypt", "/etc/letsencrypt", True),
                          setup.NGINX)
             self.addCleanup(self.cleanup_docker, "rm", "-f", nginx)
-            try:
-                http_port = self.command("docker", "port", nginx, "80/tcp").rsplit(":", 1)[1]
-                https_port = self.command("docker", "port", nginx, "443/tcp").rsplit(":", 1)[1]
-            except subprocess.CalledProcessError:
-                logs = subprocess.run(["docker", "logs", nginx], text=True, capture_output=True)
-                self.fail(f"NGINX failed to start:\n{logs.stdout}\n{logs.stderr}")
-            try:
-                setup.wait_for_acme_webroot(webroot, port=int(http_port), timeout=10)
-            except RuntimeError as error:
-                logs = subprocess.run(["docker", "logs", nginx], text=True, capture_output=True)
-                probe = subprocess.run(["curl", "--noproxy", "*", "-v", "--max-time", "3",
-                                        f"http://127.0.0.1:{http_port}/.well-known/acme-challenge/token"],
-                                       text=True, capture_output=True)
-                top = subprocess.run(["docker", "top", nginx], text=True, capture_output=True)
-                self.fail(f"{error}\n{logs.stdout}\n{logs.stderr}\n{probe.stderr}\n{top.stdout}")
-            challenge_result = self.command("curl", "--fail", "--silent", "--noproxy", "*",
-                                            f"http://127.0.0.1:{http_port}/.well-known/acme-challenge/token")
+            challenge_result = self.command("docker", "exec", nginx, "curl", "--fail", "--silent",
+                                            "--noproxy", "*",
+                                            "http://127.0.0.1/.well-known/acme-challenge/token")
             self.assertEqual(challenge_result, "challenge")
-            curl = ["curl", "--silent", "--show-error", "--noproxy", "*",
-                    "--cacert", str(certdir / "fullchain.pem"),
-                    "--resolve", f"{hostname}:{https_port}:127.0.0.1"]
-            url = f"https://{hostname}:{https_port}/"
-            auth_curl = ["curl", "--silent", "--show-error", "--noproxy", "*",
-                         "--cacert", str(certdir / "fullchain.pem"),
-                         "--resolve", f"auth.{hostname}:{https_port}:127.0.0.1"]
-            auth_url = f"https://auth.{hostname}:{https_port}/"
+            curl = ["docker", "exec", nginx, "curl", "--silent", "--show-error", "--noproxy", "*",
+                    "--cacert", f"/etc/letsencrypt/live/{hostname}/fullchain.pem",
+                    "--resolve", f"{hostname}:443:127.0.0.1"]
+            url = f"https://{hostname}/"
+            auth_curl = ["docker", "exec", nginx, "curl", "--silent", "--show-error", "--noproxy", "*",
+                         "--cacert", f"/etc/letsencrypt/live/{hostname}/fullchain.pem",
+                         "--resolve", f"auth.{hostname}:443:127.0.0.1"]
+            auth_url = f"https://auth.{hostname}/"
             self.assertEqual(self.command(*auth_curl, "-o", "/dev/null", "-w", "%{http_code}", auth_url), "404")
             self.assertEqual(self.command(*curl, "-o", "/dev/null", "-w", "%{http_code}", url), "502")
             self.command("docker", "run", "-d", "--name", app, "--network", network,
@@ -125,9 +110,46 @@ class ContainerIntegrationTests(unittest.TestCase):
             self.assertEqual(result, "403")
             self.assertEqual(first_run.state(state / "claim.sqlite3"), "open")
             first_run.write_completed(state)
-            self.assertEqual(self.command(*curl, "-o", "/dev/null", "-w", "%{http_code}", url), "302")
+            self.assertEqual(self.command(*curl, "-o", "/dev/null", "-w", "%{http_code}", url), "500")
             self.assertIn(self.command(*auth_curl, "--max-time", "15", "-o", "/dev/null", "-w",
                                        "%{http_code}", auth_url), ("502", "504"))
+            auth_stub = """
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(204 if 'authorized=yes' in self.headers.get('Cookie', '') else 401)
+        self.end_headers()
+HTTPServer(('0.0.0.0', 9000), Handler).serve_forever()
+"""
+            auth, homepage = name + "-auth", name + "-homepage"
+            self.command("docker", "run", "-d", "--name", auth, "--network", network,
+                         "--network-alias", "haven-authentik-server", setup.PYTHON, "python", "-c", auth_stub)
+            self.addCleanup(self.cleanup_docker, "rm", "-f", auth)
+            config = root / "homepage"
+            config.mkdir(mode=0o700)
+            os.chown(config, 1000, 1000)
+            self.command("docker", "run", "-d", "--name", homepage, "--network", network,
+                         "--network-alias", "haven-homepage", "--user", "1000:1000",
+                         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                         "-e", "HOMEPAGE_ALLOWED_HOSTS=" + hostname,
+                         "--mount", setup.mount(config, "/app/config"), setup.HOMEPAGE)
+            self.addCleanup(self.cleanup_docker, "rm", "-f", homepage)
+            deadline = time.monotonic() + 120
+            while time.monotonic() < deadline:
+                status = self.command("docker", "inspect", "-f", "{{.State.Health.Status}}", homepage)
+                if status == "healthy":
+                    break
+                time.sleep(2)
+            self.assertEqual(status, "healthy")
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                status = self.command(*curl, "-o", "/dev/null", "-w", "%{http_code}", url)
+                if status == "302":
+                    break
+                time.sleep(1)
+            self.assertEqual(status, "302")
+            self.assertEqual(self.command(*curl, "-b", "authorized=yes", "-o", "/dev/null",
+                                          "-w", "%{http_code}", url), "200")
 
     def test_authentik_and_postgresql_start_without_published_ports(self):
         name = "haven-test-" + uuid.uuid4().hex[:12]
@@ -194,15 +216,19 @@ class ContainerIntegrationTests(unittest.TestCase):
                          "--mount", setup.mount(root / "templates", "/templates"),
                          setup.AUTHENTIK, "worker")
             worker_env.unlink()
-            self.command("docker", "run", "--rm", "--network", network,
-                         "-e", "HAVEN_HOSTNAME=test.hvn.nz",
-                         "--mount", setup.mount(guest / "first-run.py", "/app/first-run.py", True),
-                         "--mount", setup.mount(token_dir, "/run/haven-bootstrap"),
-                         setup.PYTHON, "python", "-c",
-                         "import importlib.util; s=importlib.util.spec_from_file_location('f','/app/first-run.py'); "
-                         "m=importlib.util.module_from_spec(s); s.loader.exec_module(m); "
-                         "m.provision_owner({'first_name':'Test','surname':'User','external_email':'test@example.com'},"
-                         "'test-owner','disposable-test-password')")
+            try:
+                self.command("docker", "run", "--rm", "--network", network,
+                             "-e", "HAVEN_HOSTNAME=test.hvn.nz",
+                             "--mount", setup.mount(guest / "first-run.py", "/app/first-run.py", True),
+                             "--mount", setup.mount(token_dir, "/run/haven-bootstrap"),
+                             setup.PYTHON, "python", "-c",
+                             "import importlib.util; s=importlib.util.spec_from_file_location('f','/app/first-run.py'); "
+                             "m=importlib.util.module_from_spec(s); s.loader.exec_module(m); "
+                             "m.wait_for_authentik_resources(); "
+                             "m.provision_owner({'first_name':'Test','surname':'User','external_email':'test@example.com'},"
+                             "'test-owner','disposable-test-password')")
+            except subprocess.CalledProcessError as error:
+                self.fail(error.stdout + error.stderr)
             self.assertFalse((token_dir / "token").exists())
             self.command("docker", "restart", worker)
             deadline = time.monotonic() + 180
@@ -261,6 +287,53 @@ else:
                              setup.PYTHON, "python", "-c", login_check, input=token)
             except subprocess.CalledProcessError as error:
                 self.fail(error.stderr)
+            hostname = "test.hvn.nz"
+            for directory in ("homepage", "claim", "webroot"):
+                (root / directory).mkdir(mode=0o755)
+            os.chown(root / "homepage", 1000, 1000)
+            first_run.write_completed(root / "claim")
+            certdir = root / "letsencrypt/live" / hostname
+            certdir.mkdir(parents=True)
+            self.command("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                         "-keyout", str(certdir / "privkey.pem"), "-out", str(certdir / "fullchain.pem"),
+                         "-subj", "/CN=" + hostname, "-addext",
+                         "subjectAltName=DNS:" + hostname + ",DNS:auth." + hostname)
+            (root / "nginx.conf").write_text(setup.nginx_config(hostname, True))
+            homepage, nginx = name + "-homepage", name + "-nginx"
+            self.command("docker", "run", "-d", "--name", homepage, "--network", network,
+                         "--network-alias", "haven-homepage", "--user", "1000:1000",
+                         "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+                         "-e", "HOMEPAGE_ALLOWED_HOSTS=" + hostname,
+                         "--mount", setup.mount(root / "homepage", "/app/config"), setup.HOMEPAGE)
+            self.addCleanup(self.cleanup_docker, "rm", "-f", homepage)
+            self.command("docker", "run", "-d", "--name", nginx, "--network", network,
+                         "--mount", setup.mount(root / "nginx.conf", "/etc/nginx/nginx.conf", True),
+                         "--mount", setup.mount(root / "webroot", "/var/www/acme", True),
+                         "--mount", setup.mount(root / "claim", "/var/www/claim", True),
+                         "--mount", setup.mount(root / "letsencrypt", "/etc/letsencrypt", True),
+                         setup.NGINX)
+            self.addCleanup(self.cleanup_docker, "rm", "-f", nginx)
+            deadline = time.monotonic() + 120
+            while time.monotonic() < deadline:
+                status = self.command("docker", "inspect", "-f", "{{.State.Health.Status}}", homepage)
+                if status == "healthy":
+                    break
+                time.sleep(2)
+            self.assertEqual(status, "healthy")
+            curl = ["docker", "exec", nginx, "curl", "--silent", "--show-error", "--noproxy", "*",
+                    "--cacert", f"/etc/letsencrypt/live/{hostname}/fullchain.pem",
+                    "--resolve", f"{hostname}:443:127.0.0.1"]
+            deadline = time.monotonic() + 120
+            while time.monotonic() < deadline:
+                response = self.command(*curl, "-i", f"https://{hostname}/")
+                if response.startswith(("HTTP/1.1 302", "HTTP/1.1 401")):
+                    break
+                time.sleep(2)
+            self.assertTrue(response.startswith("HTTP/1.1 302"), response)
+            self.assertIn("/outpost.goauthentik.io/start?", response)
+            response = self.command(*curl, "-i", f"https://{hostname}/outpost.goauthentik.io/start")
+            self.assertTrue(response.startswith("HTTP/1.1 302"), response)
+            self.assertIn("https://auth." + hostname, response)
 
 
 if __name__ == "__main__":

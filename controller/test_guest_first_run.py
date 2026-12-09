@@ -116,7 +116,7 @@ class FirstRunTests(unittest.TestCase):
             first_run.claim("00123", FIELDS, USERNAME, PASSWORD, "different", self.db, self.directory)
         self.assertEqual(first_run.state(self.db), "open")
 
-    def test_successful_post_redirects_to_authentik_sign_in(self):
+    def test_successful_post_acknowledges_and_links_homepage(self):
         body = ("code=00123&first_name=Test&surname=User&preferred_first_name="
                 "&external_email=test%40example.com&external_mobile=&username=test-owner"
                 "&password=disposable-test-password&confirmation=disposable-test-password").encode()
@@ -136,8 +136,9 @@ class FirstRunTests(unittest.TestCase):
         with patch.object(first_run, "claim", return_value="completed"), \
                 patch.object(first_run.threading, "Thread"):
             handler.do_POST()
-        handler.send_response.assert_called_once_with(303)
-        handler.send_header.assert_any_call("Location", "https://auth.test.hvn.nz/")
+        handler.send_response.assert_called_once_with(200)
+        self.assertIn(b"FirstRun complete", handler.wfile.getvalue())
+        self.assertIn(b'<a href="/">Open Homepage and sign in</a>', handler.wfile.getvalue())
 
     def test_owner_api_verifies_admin_and_revokes_bootstrap_token(self):
         self.provision_patch.stop()
@@ -149,8 +150,10 @@ class FirstRunTests(unittest.TestCase):
             {"username": USERNAME, "is_active": True, "is_superuser": True, "password_device": 5},
             None,
         ]
-        with patch.object(first_run, "authentik_request", side_effect=results) as request:
+        with patch.object(first_run, "authentik_request", side_effect=results) as request, \
+                patch.object(first_run, "provision_homepage") as homepage:
             first_run.provision_owner(FIELDS, USERNAME, PASSWORD, token)
+        homepage.assert_called_once_with("test-token")
         self.assertFalse(token.exists())
         self.assertEqual(request.call_args_list[-1].args[:2],
                          ("DELETE", "/api/v3/core/tokens/authentik-bootstrap-token/"))
@@ -168,6 +171,49 @@ class FirstRunTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 first_run.provision_owner(FIELDS, USERNAME, PASSWORD, token)
         self.assertTrue(token.exists())
+
+    def test_owner_api_does_not_revoke_if_homepage_configuration_fails(self):
+        self.provision_patch.stop()
+        token = self.directory / "token"
+        token.write_text("test-token")
+        results = [
+            {"results": [{"name": "authentik Admins", "is_superuser": True, "pk": "group-id"}]},
+            {"pk": 42}, None,
+            {"username": USERNAME, "is_active": True, "is_superuser": True, "password_device": 5},
+        ]
+        with patch.object(first_run, "authentik_request", side_effect=results) as request, \
+                patch.object(first_run, "provision_homepage", side_effect=RuntimeError("unavailable")):
+            with self.assertRaisesRegex(RuntimeError, "unavailable"):
+                first_run.provision_owner(FIELDS, USERNAME, PASSWORD, token)
+        self.assertTrue(token.exists())
+        self.assertFalse(any(call.args[0] == "DELETE" for call in request.call_args_list))
+
+    def test_homepage_provisioning_assigns_provider_to_embedded_outpost(self):
+        responses = [
+            {"results": [{"slug": "default-provider-authorization-implicit-consent", "pk": "auth-flow"}]},
+            {"results": [{"slug": "default-provider-invalidation-flow", "pk": "logout-flow"}]},
+            {"results": [{"managed": "goauthentik.io/outposts/embedded", "type": "proxy",
+                          "pk": "outpost-id", "providers": [7], "config": {}}]},
+            {"pk": 42}, {"slug": "haven-homepage"},
+            None,
+        ]
+        with patch.dict(os.environ, {"HAVEN_HOSTNAME": "test.hvn.nz"}), \
+                patch.object(first_run, "authentik_request", side_effect=responses) as request:
+            first_run.provision_homepage("token")
+        provider = request.call_args_list[3].args[3]
+        self.assertEqual(provider["mode"], "forward_single")
+        self.assertEqual(provider["external_host"], "https://test.hvn.nz")
+        outpost = request.call_args_list[-1].args[3]
+        self.assertEqual(outpost["providers"], [7, 42])
+        self.assertEqual(outpost["config"]["authentik_host"], "https://auth.test.hvn.nz")
+
+    def test_authentik_resources_wait_until_blueprints_are_ready(self):
+        token = self.directory / "token"
+        token.write_text("test-token")
+        with patch.object(first_run, "homepage_resources", side_effect=[None, (["a", "b"], {})]), \
+                patch.object(first_run.time, "sleep") as sleep:
+            first_run.wait_for_authentik_resources(token)
+        sleep.assert_called_once_with(2)
 
     def test_missing_state_is_not_created_by_read(self):
         missing = self.directory / "missing.sqlite3"

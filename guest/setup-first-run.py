@@ -25,8 +25,9 @@ NGINX = "nginx:1.30@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3e
 PYTHON = "python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7"
 POSTGRES = "postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d"
 AUTHENTIK = "ghcr.io/goauthentik/server:2026.11.0@sha256:2621c13c611ef730d1c8bbc807bd4d7e2e786738347352f1c9cc05dcbd005398"
+HOMEPAGE = "ghcr.io/gethomepage/homepage:v2.9.1@sha256:62d91aa40aaa6ce04facb0d378d683f0b1e1b55c5d529153ecf589d87e5fd35e"
 CONTAINERS = ("haven-nginx", "haven-first-run", "haven-authentik-server",
-              "haven-authentik-worker", "haven-postgresql")
+              "haven-authentik-worker", "haven-postgresql", "haven-homepage")
 
 
 def run(*args, capture=False, env=None):
@@ -87,9 +88,13 @@ def nginx_config(hostname, tls):
         ssl_certificate /etc/letsencrypt/live/{hostname}/fullchain.pem;
         ssl_certificate_key /etc/letsencrypt/live/{hostname}/privkey.pem;
         ssl_protocols TLSv1.2 TLSv1.3;
+        recursive_error_pages on;
+        proxy_buffers 8 16k;
+        proxy_buffer_size 32k;
         location / {{
             root /var/www/claim;
-            if (-f /var/www/claim/complete.html) {{ return 302 https://auth.{hostname}/; }}
+            error_page 418 = @homepage;
+            if (-f /var/www/claim/complete.html) {{ return 418; }}
             try_files /nonexistent @first_run;
         }}
         location @first_run {{
@@ -97,6 +102,34 @@ def nginx_config(hostname, tls):
             proxy_pass $first_run;
             proxy_set_header Host $host;
             proxy_set_header X-Forwarded-Proto https;
+        }}
+        location @homepage {{
+            auth_request /outpost.goauthentik.io/auth/nginx;
+            error_page 401 = @authentik_signin;
+            auth_request_set $auth_cookie $upstream_http_set_cookie;
+            add_header Set-Cookie $auth_cookie;
+            set $homepage http://haven-homepage:3000;
+            proxy_pass $homepage;
+            proxy_http_version 1.1;
+            proxy_set_header Host $host;
+            proxy_set_header X-Forwarded-Proto https;
+            proxy_set_header Upgrade $http_upgrade;
+            proxy_set_header Connection $connection_upgrade;
+        }}
+        location /outpost.goauthentik.io {{
+            if (!-f /var/www/claim/complete.html) {{ return 404; }}
+            set $outpost http://haven-authentik-server:9000;
+            proxy_pass $outpost$uri$is_args$args;
+            proxy_set_header Host $host;
+            proxy_set_header X-Original-URL $scheme://$host$request_uri;
+            proxy_set_header X-Forwarded-Proto https;
+            proxy_pass_request_body off;
+            proxy_set_header Content-Length "";
+        }}
+        location @authentik_signin {{
+            internal;
+            add_header Set-Cookie $auth_cookie;
+            return 302 /outpost.goauthentik.io/start?rd=$scheme://$host$request_uri;
         }}
     }}
     server {{
@@ -249,6 +282,10 @@ def create_containers(hostname):
                   "--mount", mount(BASE / "state/claim", "/state"),
                   "--mount", mount(bootstrap_dir, "/run/haven-bootstrap"),
                   "--mount", mount(SACRED, "/sacred"), "haven-first-run:pilot")
+    docker_create("haven-homepage", "--user", "1000:1000", "--cap-drop", "ALL",
+                  "--security-opt", "no-new-privileges",
+                  "--env", f"HOMEPAGE_ALLOWED_HOSTS={hostname}",
+                  "--mount", mount(BASE / "config/homepage", "/app/config"), HOMEPAGE)
     docker_create("haven-nginx", "-p", "0.0.0.0:80:80", "-p", "0.0.0.0:443:443",
                   "--mount", mount(BASE / "config/nginx.conf", "/etc/nginx/nginx.conf", True),
                   "--mount", mount(BASE / "webroot", "/var/www/acme", True),
@@ -275,7 +312,7 @@ BindsTo=docker.service srv-haven-bootstrap.mount srv-haven-sacred.mount
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-TimeoutStartSec=2100
+TimeoutStartSec=2400
 ExecStartPre=/usr/bin/python3 /usr/local/lib/haven/setup-runtime.py --verify-mount
 ExecStartPre=/usr/bin/python3 /usr/local/lib/haven/setup-runtime.py --verify-sacred-mount
 ExecStart=/usr/bin/python3 /usr/local/lib/haven/setup-first-run.py --start
@@ -313,13 +350,19 @@ def setup():
     if BASE.exists() or BASE.is_symlink():
         raise RuntimeError("first-run directory already exists; refusing to overwrite it")
     BASE.mkdir(mode=0o700)
-    for name in ("config", "secrets", "state", "state/claim", "state/postgres",
+    for name in ("config", "config/homepage", "secrets", "state", "state/claim", "state/postgres",
                  "state/authentik-media", "state/authentik-templates", "webroot"):
         (BASE / name).mkdir(mode=0o700, parents=True, exist_ok=True)
     (BASE / "webroot").chmod(0o755)
     (BASE / "state/claim").chmod(0o755)
-    for name in ("state/authentik-media", "state/authentik-templates"):
+    for name in ("state/authentik-media", "state/authentik-templates", "config/homepage"):
         os.chown(BASE / name, 1000, 1000)
+    for name, content in (("settings.yaml", "title: Haven\n"),
+                          ("services.yaml", "[]\n"), ("bookmarks.yaml", "[]\n"),
+                          ("widgets.yaml", "[]\n"), ("docker.yaml", "{}\n")):
+        path = BASE / "config/homepage" / name
+        write(path, content)
+        os.chown(path, 1000, 1000)
     install_packages()
     verify_disks()
     wait_for_clock()
@@ -378,6 +421,21 @@ def wait_for_authentik():
     raise RuntimeError(f"Authentik services did not become healthy within 15 minutes: {statuses}")
 
 
+def wait_for_homepage():
+    deadline = time.monotonic() + 120
+    status = ""
+    while time.monotonic() < deadline:
+        status = run("docker", "inspect", "-f",
+                     "{{.State.Status}} {{.State.Health.Status}}", "haven-homepage",
+                     capture=True).stdout.strip()
+        if status == "running healthy":
+            return
+        if status.startswith(("exited ", "dead ")):
+            raise RuntimeError(f"Homepage exited during startup: {status}")
+        time.sleep(2)
+    raise RuntimeError(f"Homepage did not become healthy within 2 minutes: {status}")
+
+
 def retire_bootstrap_worker():
     pending = BASE / "state/bootstrap-worker-pending"
     if not pending.exists():
@@ -419,8 +477,11 @@ def start():
     run("docker", "start", "haven-authentik-server", "haven-authentik-worker")
     wait_for_authentik()
     retire_bootstrap_worker()
+    run("docker", "start", "haven-homepage")
+    wait_for_homepage()
     if claim_state in (None, "open"):
         run("docker", "start", "haven-first-run")
+        run("docker", "exec", "haven-first-run", "python", "/app/first-run.py", "--wait-authentik")
     run("docker", "start", "haven-nginx")
     if claim_state in (None, "open"):
         for _ in range(60):
