@@ -319,13 +319,44 @@ class CreationClient(FakeClient):
         self.delete_calls += 1
         return {"id": 25, "status": "queued"}
 
+class TeardownAzure:
+    def __init__(self, log):
+        self.log = log
+        self.records = [{"type": "NS", "name": "haven1", "etag": "n1"},
+                        {"type": "A", "name": "ns-haven1", "etag": "a1"}]
+        self.fail = False
+    def authenticate(self):
+        pass
+    def verify_zone(self):
+        pass
+    def teardown_records(self, label, address):
+        self.log.append(("list", label, address))
+        return [dict(item) for item in self.records]
+    def delete_records(self, records):
+        self.log.append(("dns-delete", [item["name"] for item in records]))
+        if self.fail:
+            raise haven.AzureError("DNS deletion of A ns-haven1.hvn.nz failed or is uncertain.")
+        self.records = []
+
+
 class LifecycleTests(unittest.TestCase):
     def setUp(self):
         self.client = CreationClient()
+        self.log = []
+        self.azure = TeardownAzure(self.log)
+        original = self.client.delete_server
+        def delete_server(server_id):
+            self.log.append(("vm-delete", server_id))
+            return original(server_id)
+        self.client.delete_server = delete_server
+        sleep = patch.object(haven.time, "sleep", side_effect=lambda seconds: self.log.append(("wait", seconds)))
+        sleep.start()
+        self.addCleanup(sleep.stop)
 
     def set_server(self):
         self.client.catalog["/projects/1/servers"] = [
-            {"id": 42, "name": REQUEST["hostname"], "status": "started", "is_processing": False}
+            {"id": 42, "name": REQUEST["hostname"], "status": "started", "is_processing": False,
+             "ip_addresses": {"ipv4": [{"ip": "8.8.8.8", "is_primary": True}]}}
         ]
 
     def test_create_prompts_and_uses_selected_hostname_without_changing_request(self):
@@ -443,16 +474,16 @@ class LifecycleTests(unittest.TestCase):
         self.client.catalog["/projects/1/servers"].append({"id": 43, "name": REQUEST["hostname"]})
         self.assertEqual(len(haven.inspect(REQUEST, self.client)["servers"]), 2)
         with self.assertRaisesRegex(haven.ControllerError, "one matching"):
-            haven.delete(REQUEST, self.client, 42)
+            haven.delete(REQUEST, self.client, self.azure, 42)
         self.assertEqual(self.client.delete_calls, 0)
 
     def test_wrong_id_and_bad_disk_inventory_block_delete(self):
         self.set_server()
         with self.assertRaisesRegex(haven.ControllerError, "one matching"):
-            haven.delete(REQUEST, self.client, 43)
+            haven.delete(REQUEST, self.client, self.azure, 43)
         self.client.disks[0]["id"] = None
         with self.assertRaisesRegex(haven.ControllerError, "disk inventory"):
-            haven.delete(REQUEST, self.client, 42)
+            haven.delete(REQUEST, self.client, self.azure, 42)
         self.assertEqual(self.client.delete_calls, 0)
 
     def test_incomplete_inventory_warns_and_blocks_delete(self):
@@ -460,13 +491,14 @@ class LifecycleTests(unittest.TestCase):
         del self.client.disks[0]["size"]
         self.assertTrue(haven.inspect(REQUEST, self.client)["warnings"])
         with self.assertRaisesRegex(haven.ControllerError, "incomplete"):
-            haven.delete(REQUEST, self.client, 42)
+            haven.delete(REQUEST, self.client, self.azure, 42)
         self.assertEqual(self.client.delete_calls, 0)
 
     def test_delete_requires_authorization_and_server_id_before_token(self):
         path = str(Path(__file__).parent / "example-request.json")
         for args in (["delete", path], ["delete", path, "--authorize-delete"],
-                     ["delete", path, "--authorize-delete", "--server-id", "0"]):
+                     ["delete", path, "--authorize-delete", "--server-id", "0"],
+                     ["delete", path, "--authorize-delete", "--server-id", "42"]):
             with self.subTest(args=args), patch.object(haven, "read_token") as token:
                 self.assertEqual(haven.main(args), 1)
                 token.assert_not_called()
@@ -475,7 +507,7 @@ class LifecycleTests(unittest.TestCase):
         self.set_server()
         with patch("builtins.input", return_value="no"), redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(haven.ControllerError, "no delete request sent"):
-                haven.delete(REQUEST, self.client, 42)
+                haven.delete(REQUEST, self.client, self.azure, 42)
         self.assertEqual(self.client.delete_calls, 0)
 
     def test_changed_target_after_confirmation_blocks_delete(self):
@@ -485,17 +517,48 @@ class LifecycleTests(unittest.TestCase):
             return "DELETE 42"
         with patch("builtins.input", side_effect=confirm), redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(haven.ControllerError, "inventory changed"):
-                haven.delete(REQUEST, self.client, 42)
+                haven.delete(REQUEST, self.client, self.azure, 42)
         self.assertEqual(self.client.delete_calls, 0)
 
     def test_delete_submitted_once_and_completion_unverified(self):
         self.set_server()
         with patch("builtins.input", return_value="DELETE 42"), redirect_stdout(io.StringIO()) as output:
             with self.assertRaisesRegex(haven.ControllerError, "Deletion and billing cessation are unverified"):
-                haven.delete(REQUEST, self.client, 42)
+                haven.delete(REQUEST, self.client, self.azure, 42)
         self.assertIn('"id": 101', output.getvalue())
         self.assertIn('"id": 25', output.getvalue())
+        self.assertIn("NS haven1.hvn.nz", output.getvalue())
         self.assertEqual(self.client.delete_calls, 1)
+        self.assertEqual(self.log, [("list", "haven1", "8.8.8.8"), ("list", "haven1", "8.8.8.8"),
+                                    ("dns-delete", ["haven1", "ns-haven1"]), ("wait", 330),
+                                    ("list", "haven1", "8.8.8.8"), ("vm-delete", 42)])
+
+    def test_interrupted_dns_cache_wait_keeps_vm(self):
+        self.set_server()
+        haven.time.sleep.side_effect = KeyboardInterrupt
+        with patch("builtins.input", return_value="DELETE 42"), redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(haven.ControllerError, "DNS records were deleted, but the VM was not"):
+                haven.delete(REQUEST, self.client, self.azure, 42)
+        self.assertEqual(self.client.delete_calls, 0)
+
+    def test_dns_deletion_failure_keeps_vm(self):
+        self.set_server()
+        self.azure.fail = True
+        with patch("builtins.input", return_value="DELETE 42"), redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(haven.ControllerError, "ns-haven1.*VM was not deleted"):
+                haven.delete(REQUEST, self.client, self.azure, 42)
+        self.assertEqual(self.client.delete_calls, 0)
+
+    def test_changed_dns_after_confirmation_blocks_delete(self):
+        self.set_server()
+        def confirm(prompt):
+            self.azure.records[1]["etag"] = "a2"
+            return "DELETE 42"
+        with patch("builtins.input", side_effect=confirm), redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(haven.ControllerError, "DNS records changed"):
+                haven.delete(REQUEST, self.client, self.azure, 42)
+        self.assertNotIn("dns-delete", [entry[0] for entry in self.log])
+        self.assertEqual(self.client.delete_calls, 0)
 
     def test_delete_command_reports_unverified_even_if_server_disappears(self):
         self.set_server()
@@ -506,6 +569,8 @@ class LifecycleTests(unittest.TestCase):
             return {"id": 25, "status": "queued"}
         self.client.delete_server = accepted
         with patch.object(haven, "read_token", return_value="token"), \
+                patch.object(haven, "read_env", return_value={}), \
+                patch.object(haven, "AzureDNS", return_value=self.azure), \
                 patch.object(haven, "VoyagerClient", return_value=self.client), \
                 patch("builtins.input", return_value="DELETE 42"), \
                 redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
@@ -523,7 +588,7 @@ class LifecycleTests(unittest.TestCase):
         self.client.delete_server = timeout
         with patch("builtins.input", return_value="DELETE 42"), redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(haven.ControllerError, "uncertain; do not retry"):
-                haven.delete(REQUEST, self.client, 42)
+                haven.delete(REQUEST, self.client, self.azure, 42)
         self.assertEqual(self.client.delete_calls, 1)
 
     def test_post_delete_inventory_failure_reports_uncertain(self):
@@ -534,13 +599,13 @@ class LifecycleTests(unittest.TestCase):
             nonlocal reads
             if path == "/projects/1/servers":
                 reads += 1
-                if reads == 3:
+                if reads == 4:
                     raise haven.ControllerError("inventory unavailable")
             return original(path)
         self.client.list_all = list_all
         with patch("builtins.input", return_value="DELETE 42"), redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(haven.ControllerError, "task 25 was submitted.*unverified"):
-                haven.delete(REQUEST, self.client, 42)
+                haven.delete(REQUEST, self.client, self.azure, 42)
         self.assertEqual(self.client.delete_calls, 1)
 
     def test_server_inventory_failure_blocks_creation(self):

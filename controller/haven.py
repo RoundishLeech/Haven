@@ -14,7 +14,7 @@ import urllib.request
 import warnings
 from pathlib import Path
 
-from azure_dns import AzureDNS, AzureError
+from azure_dns import TTL as DNS_TTL, AzureDNS, AzureError
 
 
 class ControllerError(Exception):
@@ -358,6 +358,28 @@ def pilot_hostname(value):
     return hostname
 
 
+def primary_ipv4(addresses):
+    if addresses is None:
+        return None
+    if not isinstance(addresses, dict):
+        raise ControllerError("Voyager returned invalid IP addresses")
+    ipv4 = addresses.get("ipv4", [])
+    if not isinstance(ipv4, list) or any(not isinstance(item, dict) for item in ipv4):
+        raise ControllerError("Voyager returned invalid IPv4 inventory")
+    primary = [item for item in ipv4 if item.get("is_primary") is True]
+    if len(primary) > 1:
+        raise ControllerError("Voyager returned multiple primary IPv4 addresses")
+    if not primary:
+        return None
+    try:
+        address = ipaddress.IPv4Address(primary[0]["ip"])
+    except (KeyError, ValueError, TypeError):
+        raise ControllerError("Voyager returned an invalid primary IPv4 address") from None
+    if not address.is_global:
+        raise ControllerError("Voyager primary IPv4 address is not public")
+    return str(address)
+
+
 def wait_for_ipv4(request, client, server_id):
     for attempt in range(60):
         servers = matching_servers(request, client)
@@ -369,24 +391,9 @@ def wait_for_ipv4(request, client, server_id):
                 if attempt < 59:
                     time.sleep(5)
                 continue
-            addresses = server.get("ip_addresses")
-            if addresses is not None and not isinstance(addresses, dict):
-                raise ControllerError("Voyager returned invalid IP addresses")
-            if isinstance(addresses, dict):
-                ipv4 = addresses.get("ipv4", [])
-                if not isinstance(ipv4, list) or any(not isinstance(item, dict) for item in ipv4):
-                    raise ControllerError("Voyager returned invalid IPv4 inventory")
-                primary = [item for item in ipv4 if item.get("is_primary") is True]
-                if len(primary) > 1:
-                    raise ControllerError("Voyager returned multiple primary IPv4 addresses")
-                if primary:
-                    try:
-                        address = ipaddress.IPv4Address(primary[0]["ip"])
-                    except (KeyError, ValueError, TypeError):
-                        raise ControllerError("Voyager returned an invalid primary IPv4 address") from None
-                    if not address.is_global:
-                        raise ControllerError("Voyager primary IPv4 address is not public")
-                    return str(address)
+            address = primary_ipv4(server.get("ip_addresses"))
+            if address:
+                return address
         if attempt < 59:
             time.sleep(5)
     raise ControllerError("timed out waiting for Voyager primary IPv4; inspect the VM manually")
@@ -394,6 +401,8 @@ def wait_for_ipv4(request, client, server_id):
 
 def deploy(request, voyager, azure):
     label = dns_label(request["hostname"])
+    if len(label) > 60:
+        raise ControllerError("pilot hostname label must be at most 60 characters for its nameserver name")
     azure.authenticate()
     azure.check_available(label)
     server_id = create(request, voyager)
@@ -402,7 +411,7 @@ def deploy(request, voyager, azure):
     try:
         address = wait_for_ipv4(request, voyager, server_id)
         azure.check_available(label)
-        records = azure.create_records(label, address)
+        records = azure.create_delegation(label, address)
     except (AzureError, ControllerError, KeyboardInterrupt) as error:
         raise ControllerError(
             f"VM {server_id} was created, but DNS did not complete: {error}. "
@@ -410,7 +419,8 @@ def deploy(request, voyager, azure):
         ) from None
     print(json.dumps({"server_id": server_id, "ipv4": address, "records": records,
                       "url": f'https://{request["hostname"]}',
-                      "message": "Azure DNS configured; propagation, TLS and guest readiness are not verified."}),
+                      "message": "Azure DNS delegation configured; the guest's DNS, TLS and readiness "
+                                 "are not verified."}),
           flush=True)
 
 
@@ -449,15 +459,25 @@ def inspect(request, client):
     }
 
 
-def delete(request, client, server_id):
+DNS_CACHE_WAIT = DNS_TTL + 30
+
+
+def delete(request, client, azure, server_id):
     inspection = inspect(request, client)
     servers = inspection["servers"]
     if len(servers) != 1 or servers[0]["id"] != server_id:
         raise ControllerError("server ID and hostname do not identify one matching project server; inspect manually")
     if inspection["warnings"]:
         raise ControllerError("server or disk inventory is incomplete; inspect manually before deletion")
+    label = dns_label(request["hostname"])
+    address = primary_ipv4(servers[0]["ip_addresses"])
+    azure.authenticate()
+    azure.verify_zone()
+    records = azure.teardown_records(label, address)
     print(json.dumps({"project_id": request["project_id"], "target": servers[0],
-                      "warning": "Deleting this server may delete its disks and data."}, indent=2),
+                      "dns_records_to_delete": [f"{item['type']} {item['name']}.hvn.nz" for item in records],
+                      "warning": "Deleting this server may delete its disks and data. "
+                                 "DNS records are deleted first."}, indent=2),
           flush=True)
     try:
         confirmation = input(f"Type DELETE {server_id} to confirm: ")
@@ -467,6 +487,25 @@ def delete(request, client, server_id):
         raise ControllerError("deletion not confirmed; no delete request sent")
     if inspect(request, client)["servers"] != servers:
         raise ControllerError("server or disk inventory changed; no delete request sent")
+    if azure.teardown_records(label, address) != records:
+        raise ControllerError("DNS records changed; no delete request sent")
+    try:
+        azure.delete_records(records)
+    except (AzureError, KeyboardInterrupt) as error:
+        raise ControllerError(f"{error} The VM was not deleted; resolve DNS before deleting it") from None
+    if records:
+        # Resolvers may still send queries to this IP until cached delegation records expire.
+        print(f"DNS records deleted; waiting {DNS_CACHE_WAIT} seconds for cached delegation to expire "
+              "before deleting the VM.", flush=True)
+        try:
+            time.sleep(DNS_CACHE_WAIT)
+            if azure.teardown_records(label, address):
+                raise AzureError("Haven DNS records reappeared after deletion.")
+            if inspect(request, client)["servers"] != servers:
+                raise ControllerError("server or disk inventory changed")
+        except (AzureError, ControllerError, KeyboardInterrupt) as error:
+            raise ControllerError(f"DNS records were deleted, but the VM was not: {error or 'interrupted'}. "
+                                  "Wait at least five minutes, inspect, then rerun delete") from None
     try:
         task = client.delete_server(server_id)
     except (ControllerError, KeyboardInterrupt) as error:
@@ -585,7 +624,10 @@ def main(argv=None):
         elif args.command == "status":
             print(json.dumps(inspect(request, VoyagerClient(read_token(args.env_file))), indent=2))
         else:
-            delete(request, VoyagerClient(read_token(args.env_file)), args.server_id)
+            if args.env_file is None:
+                raise ControllerError("delete requires --env-file with Voyager and Azure credentials")
+            azure = AzureDNS(read_env(args.env_file))
+            delete(request, VoyagerClient(read_token(args.env_file)), azure, args.server_id)
     except (ControllerError, AzureError, OSError, ValueError, EOFError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1

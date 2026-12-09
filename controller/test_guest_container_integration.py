@@ -34,7 +34,7 @@ class ContainerIntegrationTests(unittest.TestCase):
     def cleanup_docker(self, *args):
         subprocess.run(["docker", *args], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
 
-    def test_https_claim_acme_path_and_missing_upstream(self):
+    def test_https_claim_http_redirect_and_missing_upstream(self):
         name = "haven-test-" + uuid.uuid4().hex[:12]
         nginx, app, network, image = name + "-nginx", name + "-app", name + "-net", name + ":pilot"
         hostname = "test.hvn.nz"
@@ -55,27 +55,22 @@ class ContainerIntegrationTests(unittest.TestCase):
             self.command("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
                          "-keyout", str(certdir / "privkey.pem"), "-out", str(certdir / "fullchain.pem"),
                          "-subj", "/CN=" + hostname, "-addext",
-                         "subjectAltName=DNS:" + hostname + ",DNS:auth." + hostname)
-            (root / "nginx.conf").write_text(setup.nginx_config(hostname, True))
+                         "subjectAltName=DNS:" + hostname + ",DNS:*." + hostname)
+            (root / "nginx.conf").write_text(setup.nginx_config(hostname))
             state, data = root / "state", root / "data"
             state.mkdir(mode=0o755)
             data.mkdir()
-            webroot = root / "webroot"
-            challenge = webroot / ".well-known/acme-challenge"
-            challenge.mkdir(parents=True)
-            webroot.chmod(0o755)
-            (challenge / "token").write_text("challenge")
             self.command("docker", "run", "-d", "--name", nginx, "--network", network,
                          "--mount", setup.mount(root / "nginx.conf", "/etc/nginx/nginx.conf", True),
-                         "--mount", setup.mount(webroot, "/var/www/acme", True),
                          "--mount", setup.mount(state, "/var/www/claim", True),
                          "--mount", setup.mount(root / "letsencrypt", "/etc/letsencrypt", True),
                          setup.NGINX)
             self.addCleanup(self.cleanup_docker, "rm", "-f", nginx)
-            challenge_result = self.command("docker", "exec", nginx, "curl", "--fail", "--silent",
-                                            "--noproxy", "*",
-                                            "http://127.0.0.1/.well-known/acme-challenge/token")
-            self.assertEqual(challenge_result, "challenge")
+            plain = ["docker", "exec", nginx, "curl", "--silent", "--noproxy", "*", "-o", "/dev/null",
+                     "-w", "%{http_code} %{redirect_url}"]
+            self.assertEqual(self.command(*plain, "-H", "Host: app." + hostname, "http://127.0.0.1/x?y=1"),
+                             f"301 https://app.{hostname}/x?y=1")
+            self.assertEqual(self.command(*plain, "-H", "Host: other.example", "http://127.0.0.1/"), "404")
             curl = ["docker", "exec", nginx, "curl", "--silent", "--show-error", "--noproxy", "*",
                     "--cacert", f"/etc/letsencrypt/live/{hostname}/fullchain.pem",
                     "--resolve", f"{hostname}:443:127.0.0.1"]
@@ -288,7 +283,7 @@ else:
             except subprocess.CalledProcessError as error:
                 self.fail(error.stderr)
             hostname = "test.hvn.nz"
-            for directory in ("homepage", "claim", "webroot"):
+            for directory in ("homepage", "claim"):
                 (root / directory).mkdir(mode=0o755)
             os.chown(root / "homepage", 1000, 1000)
             first_run.write_completed(root / "claim")
@@ -297,8 +292,8 @@ else:
             self.command("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
                          "-keyout", str(certdir / "privkey.pem"), "-out", str(certdir / "fullchain.pem"),
                          "-subj", "/CN=" + hostname, "-addext",
-                         "subjectAltName=DNS:" + hostname + ",DNS:auth." + hostname)
-            (root / "nginx.conf").write_text(setup.nginx_config(hostname, True))
+                         "subjectAltName=DNS:" + hostname + ",DNS:*." + hostname)
+            (root / "nginx.conf").write_text(setup.nginx_config(hostname))
             homepage, nginx = name + "-homepage", name + "-nginx"
             self.command("docker", "run", "-d", "--name", homepage, "--network", network,
                          "--network-alias", "haven-homepage", "--user", "1000:1000",
@@ -308,7 +303,6 @@ else:
             self.addCleanup(self.cleanup_docker, "rm", "-f", homepage)
             self.command("docker", "run", "-d", "--name", nginx, "--network", network,
                          "--mount", setup.mount(root / "nginx.conf", "/etc/nginx/nginx.conf", True),
-                         "--mount", setup.mount(root / "webroot", "/var/www/acme", True),
                          "--mount", setup.mount(root / "claim", "/var/www/claim", True),
                          "--mount", setup.mount(root / "letsencrypt", "/etc/letsencrypt", True),
                          setup.NGINX)

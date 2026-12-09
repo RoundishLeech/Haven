@@ -11,4 +11,3 @@ TimeoutStartSec=5400
 ExecStartPre=/usr/bin/python3 /usr/local/lib/haven/setup-runtime.py --verify-mount
 ExecStartPre=/usr/bin/python3 /usr/local/lib/haven/setup-runtime.py --verify-sacred-mount
 ExecStart=/usr/bin/python3 /usr/local/lib/haven/setup-first-run.py
-ExecStopPost=/usr/bin/python3 /usr/local/lib/haven/setup-first-run.py --cleanup-acme
