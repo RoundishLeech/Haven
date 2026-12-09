@@ -1,6 +1,8 @@
 import importlib.util
 import io
 import json
+import os
+import shutil
 import socket
 import subprocess
 import tempfile
@@ -70,6 +72,48 @@ class FirstRunSetupTests(unittest.TestCase):
         self.assertIn("python3-certbot-dns-rfc2136", calls[1].args)
         self.assertEqual(calls[2].args, ("systemctl", "enable", "--now", "systemd-timesyncd.service"))
 
+    @unittest.skipUnless(os.geteuid() == 0 and shutil.which("setfacl") and shutil.which("setpriv"),
+                         "filesystem permission test needs root, setfacl and setpriv")
+    def test_app_storage_limits_access_and_shares_new_photo_files(self):
+        run = setup.run
+        uids = {"haven-filestash": 61201, "haven-immich": 61202, "haven-openwebui": 61203}
+
+        def account(name):
+            return SimpleNamespace(pw_uid=uids[name], pw_gid=uids[name])
+
+        def prepare(*args):
+            if args[0] != "useradd":
+                return run(*args)
+
+        def as_app(app, *args):
+            uid = str(uids[f"haven-{app}"])
+            return subprocess.run(["setpriv", "--reuid", uid, "--regid", uid, "--clear-groups",
+                                   "--no-new-privs", *args], capture_output=True, text=True)
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            root.chmod(0o711)
+            with patch.object(setup, "SACRED", root), patch.object(setup.pwd, "getpwnam", account), \
+                    patch.object(setup, "run", side_effect=prepare):
+                setup.prepare_app_storage()
+            files = root / "files"
+            album = files / "photos/album"
+            photo = album / "photo.jpg"
+            other = files / "private.txt"
+            for app, command, path in (("filestash", "touch", other),
+                                       ("filestash", "mkdir", album),
+                                       ("immich", "touch", photo),
+                                       ("filestash", "touch", photo)):
+                result = as_app(app, command, path)
+                self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotEqual(as_app("immich", "ls", files).returncode, 0)
+            self.assertNotEqual(as_app("immich", "cat", other).returncode, 0)
+            self.assertNotEqual(as_app("openwebui", "cat", photo).returncode, 0)
+            for name, uid in uids.items():
+                app = name.removeprefix("haven-")
+                self.assertEqual((root / "state" / app).stat().st_uid, uid)
+                self.assertEqual((root / "secrets" / app).stat().st_mode & 0o777, 0o700)
+
     def test_setup_writes_services_and_requests_all_names(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -80,6 +124,7 @@ class FirstRunSetupTests(unittest.TestCase):
                     patch.object(setup, "SYSTEMD", root / "systemd"), \
                     patch.object(setup, "SCRIPTS", root / "scripts"), \
                     patch.object(setup, "verify_disks"), patch.object(setup, "install_packages"), \
+                    patch.object(setup, "prepare_app_storage") as prepare_storage, \
                     patch.object(setup, "wait_for_clock"), \
                     patch.object(setup, "public_ipv4", return_value="8.8.8.8"), \
                     patch.object(setup, "configure_dns") as configure, \
@@ -90,6 +135,7 @@ class FirstRunSetupTests(unittest.TestCase):
                     patch.object(setup, "certbot") as certbot, \
                     patch.object(setup, "run") as run:
                 setup.setup()
+            prepare_storage.assert_called_once()
             configure.assert_called_once_with("example.hvn.nz", "8.8.8.8")
             wait.assert_called_once_with("example.hvn.nz", "8.8.8.8")
             certbot.assert_called_once()
@@ -116,6 +162,7 @@ class FirstRunSetupTests(unittest.TestCase):
             with patch.object(setup, "BASE", root / "bootstrap"), \
                     patch.object(setup, "STATE", root / "os-state"), \
                     patch.object(setup, "verify_disks"), patch.object(setup, "install_packages"), \
+                    patch.object(setup, "prepare_app_storage"), \
                     patch.object(setup, "wait_for_clock"), \
                     patch.object(setup, "public_ipv4", return_value="8.8.8.8"), \
                     patch.object(setup, "configure_dns"), \

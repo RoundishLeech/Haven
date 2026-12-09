@@ -213,9 +213,11 @@ def provision_homepage(token):
     })
 
 
-def claim(code, fields, username, password, confirmation, path=DB, data=DATA):
+def claim(code, fields, username, password, confirmation, path=DB, data=DATA, *, openrouter_key=""):
     fields = validate_fields(fields)
     validate_credentials(username, password, confirmation)
+    if not re.fullmatch(r"[!-~]{0,512}", openrouter_key):
+        raise ValueError("Invalid OpenRouter API key.")
     with connect(path) as db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT status, salt, digest, expires, attempts, boot_id, "
@@ -241,6 +243,9 @@ def claim(code, fields, username, password, confirmation, path=DB, data=DATA):
         create_owner_data(data, fields)
         stage = "Authentik account"
         provision_owner(fields, username, password)
+        if openrouter_key:
+            stage = "OpenRouter key storage"
+            store_openrouter_key(data, openrouter_key)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.CalledProcessError) as error:
         with connect(path) as db:
             db.execute("UPDATE claim SET status = 'failed'")
@@ -289,6 +294,20 @@ def create_owner_data(data, fields):
             os.fsync(fd)
         finally:
             os.close(fd)
+
+
+def store_openrouter_key(data, key):
+    directory = os.open(data / "secrets/openwebui", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fd = os.open("openrouter-api-key", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600,
+                     dir_fd=directory)
+        with os.fdopen(fd, "w", encoding="ascii") as file:
+            file.write(key)
+            file.flush()
+            os.fsync(file.fileno())
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -340,6 +359,8 @@ class Handler(BaseHTTPRequestHandler):
 <p>Use at least 12 characters for the password.</p>
 <p><label>Password <input name="password" type="password" minlength="12" maxlength="200" required autocomplete="new-password"></label></p>
 <p><label>Confirm password <input name="confirmation" type="password" minlength="12" maxlength="200" required autocomplete="new-password"></label></p>
+<p><label>Disposable OpenRouter API key for Open WebUI (optional)
+<input name="openrouter_key" type="password" maxlength="512" autocomplete="off"></label></p>
 <button type="submit">Complete FirstRun</button></form></html>""")
 
     def do_POST(self):
@@ -352,11 +373,14 @@ class Handler(BaseHTTPRequestHandler):
             if length < 1 or length > 8192:
                 raise ValueError("Invalid form.")
             raw = self.rfile.read(length).decode("utf-8")
-            form = urllib.parse.parse_qs(raw, keep_blank_values=True, strict_parsing=True, max_num_fields=9)
-            if set(form) != set(FIELDS) | {"code", "username", "password", "confirmation"} or any(len(values) != 1 for values in form.values()):
+            form = urllib.parse.parse_qs(raw, keep_blank_values=True, strict_parsing=True,
+                                         max_num_fields=len(FIELDS) + 5)
+            required = set(FIELDS) | {"code", "username", "password", "confirmation"}
+            if form.keys() - {"openrouter_key"} != required or any(len(values) != 1 for values in form.values()):
                 raise ValueError("Invalid form.")
             result = claim(form["code"][0], {key: form[key][0] for key in FIELDS},
-                           form["username"][0], form["password"][0], form["confirmation"][0])
+                           form["username"][0], form["password"][0], form["confirmation"][0],
+                           openrouter_key=form.get("openrouter_key", [""])[0])
         except (UnicodeError, ValueError):
             return self.respond(400, "Invalid form. Check the fields and try again.")
         except (OSError, sqlite3.Error, KeyError, TypeError, RuntimeError, subprocess.CalledProcessError):

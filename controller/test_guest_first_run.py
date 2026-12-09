@@ -21,6 +21,7 @@ FIELDS = {"first_name": "Test", "surname": "User", "preferred_first_name": "",
           "external_email": "test@example.com", "external_mobile": ""}
 USERNAME = "test-owner"
 PASSWORD = "disposable-test-password"
+OPENROUTER_KEY = "disposable-openrouter-test-key"
 
 
 class FirstRunTests(unittest.TestCase):
@@ -39,8 +40,9 @@ class FirstRunTests(unittest.TestCase):
         self.provision = self.provision_patch.start()
         self.addCleanup(self.provision_patch.stop)
 
-    def claim(self, code):
-        return first_run.claim(code, FIELDS, USERNAME, PASSWORD, PASSWORD, self.db, self.directory)
+    def claim(self, code, *, openrouter_key=""):
+        return first_run.claim(code, FIELDS, USERNAME, PASSWORD, PASSWORD, self.db, self.directory,
+                               openrouter_key=openrouter_key)
 
     def test_code_only_in_console_and_initialize_is_single_use(self):
         self.assertIn("00123", self.console.read_text())
@@ -95,7 +97,26 @@ class FirstRunTests(unittest.TestCase):
         self.assertIn("CA:TRUE", cert)
         self.assertEqual(first_run.state(self.db), "completed")
         self.assertIn("FirstRun complete", (self.directory / "complete.html").read_text())
+        self.assertFalse((self.directory / "secrets/openwebui/openrouter-api-key").exists())
         self.assertEqual(self.claim("00123"), "unavailable")
+
+    def test_openrouter_key_requires_valid_claim_and_stays_out_of_owner_data(self):
+        key = self.directory / "secrets/openwebui/openrouter-api-key"
+        key.parent.mkdir(mode=0o700, parents=True)
+        self.assertEqual(self.claim("99999", openrouter_key=OPENROUTER_KEY), "incorrect")
+        self.assertFalse(key.exists())
+        self.assertEqual(self.claim("00123", openrouter_key=OPENROUTER_KEY), "completed")
+        self.assertEqual(key.read_text(), OPENROUTER_KEY)
+        self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+        self.assertNotIn(OPENROUTER_KEY, (self.directory / "first-run/owner.json").read_text())
+        self.assertNotIn(OPENROUTER_KEY.encode(), self.db.read_bytes())
+        self.provision.assert_called_once_with(FIELDS, USERNAME, PASSWORD)
+
+    def test_invalid_openrouter_key_does_not_consume_claim(self):
+        with self.assertRaisesRegex(ValueError, "Invalid OpenRouter API key"):
+            self.claim("00123", openrouter_key="test-key\nextra-line")
+        self.assertEqual(first_run.state(self.db), "open")
+        self.provision.assert_not_called()
 
     def test_failed_key_generation_consumes_claim(self):
         with patch.object(first_run, "create_owner_data", side_effect=OSError("failure")):
@@ -119,7 +140,8 @@ class FirstRunTests(unittest.TestCase):
     def test_successful_post_acknowledges_and_links_homepage(self):
         body = ("code=00123&first_name=Test&surname=User&preferred_first_name="
                 "&external_email=test%40example.com&external_mobile=&username=test-owner"
-                "&password=disposable-test-password&confirmation=disposable-test-password").encode()
+                "&password=disposable-test-password&confirmation=disposable-test-password"
+                f"&openrouter_key={OPENROUTER_KEY}").encode()
         handler = object.__new__(first_run.Handler)
         handler.server = SimpleNamespace(hostname="test.hvn.nz", shutdown=unittest.mock.Mock())
         handler.path = "/"
@@ -133,12 +155,15 @@ class FirstRunTests(unittest.TestCase):
         handler.send_response = unittest.mock.Mock()
         handler.send_header = unittest.mock.Mock()
         handler.end_headers = unittest.mock.Mock()
-        with patch.object(first_run, "claim", return_value="completed"), \
+        with patch.object(first_run, "claim", return_value="completed") as claim, \
                 patch.object(first_run.threading, "Thread"):
             handler.do_POST()
+        claim.assert_called_once_with("00123", FIELDS, USERNAME, PASSWORD, PASSWORD,
+                                      openrouter_key=OPENROUTER_KEY)
         handler.send_response.assert_called_once_with(200)
         self.assertIn(b"FirstRun complete", handler.wfile.getvalue())
         self.assertIn(b'<a href="/">Open Homepage and sign in</a>', handler.wfile.getvalue())
+        self.assertNotIn(OPENROUTER_KEY.encode(), handler.wfile.getvalue())
 
     def test_owner_api_verifies_admin_and_revokes_bootstrap_token(self):
         self.provision_patch.stop()
