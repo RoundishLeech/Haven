@@ -21,6 +21,8 @@ class FirstRunSetupTests(unittest.TestCase):
             setup.install_packages()
         calls = run.call_args_list
         self.assertIn("systemd-timesyncd", calls[1].args)
+        self.assertIn("knot", calls[1].args)
+        self.assertIn("python3-certbot-dns-rfc2136", calls[1].args)
         self.assertEqual(calls[2].args, ("systemctl", "enable", "--now", "systemd-timesyncd.service"))
 
     def test_setup_writes_services_and_requests_all_names(self):
@@ -33,17 +35,24 @@ class FirstRunSetupTests(unittest.TestCase):
                     patch.object(setup, "SYSTEMD", root / "systemd"), \
                     patch.object(setup, "SCRIPTS", root / "scripts"), \
                     patch.object(setup, "verify_disks"), patch.object(setup, "install_packages"), \
-                    patch.object(setup, "wait_for_clock"), patch.object(setup, "wait_for_dns"), \
-                    patch.object(setup, "wait_for_acme_webroot"), \
+                    patch.object(setup, "wait_for_clock"), \
+                    patch.object(setup, "public_ipv4", return_value="8.8.8.8"), \
+                    patch.object(setup, "configure_dns") as configure, \
+                    patch.object(setup, "wait_for_dns") as wait, \
                     patch.object(setup, "bootstrap_password_hash", return_value="pbkdf2_sha256$test"), \
                     patch.object(setup, "instance", return_value=("example.hvn.nz", "admin@example.com")), \
-                    patch.object(setup.os, "chown"), patch.object(setup, "cleanup_acme"), \
+                    patch.object(setup.os, "chown"), \
                     patch.object(setup, "certbot") as certbot, \
                     patch.object(setup, "run") as run:
                 setup.setup()
+            configure.assert_called_once_with("example.hvn.nz", "8.8.8.8")
+            wait.assert_called_once_with("example.hvn.nz", "8.8.8.8")
             certbot.assert_called_once()
-            self.assertIn("auth.example.hvn.nz", certbot.call_args.args)
-            self.assertIn("files.example.hvn.nz", certbot.call_args.args)
+            args = certbot.call_args.args
+            self.assertEqual(args[args.index("--authenticator") + 1], "dns-rfc2136")
+            self.assertEqual([args[i + 1] for i, value in enumerate(args) if value == "-d"],
+                             ["example.hvn.nz", "*.example.hvn.nz"])
+            self.assertNotIn("webroot", " ".join(args))
             self.assertTrue((root / "os-state/first-run-configured").is_file())
             self.assertTrue((root / "systemd/haven-pilot.service").is_file())
             self.assertTrue(any("haven-pilot.service" in call.args for call in run.call_args_list))
@@ -55,21 +64,23 @@ class FirstRunSetupTests(unittest.TestCase):
             self.assertIn(setup.HOMEPAGE, homepage.args)
             self.assertNotIn("-p", homepage.args)
 
-    def test_dns_failure_cleans_up_acme_and_does_not_create_services(self):
+    def test_dns_failure_does_not_request_certificate_or_create_services(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "os-state").mkdir()
             with patch.object(setup, "BASE", root / "bootstrap"), \
                     patch.object(setup, "STATE", root / "os-state"), \
                     patch.object(setup, "verify_disks"), patch.object(setup, "install_packages"), \
-                    patch.object(setup, "wait_for_clock"), patch.object(setup, "wait_for_acme_webroot"), \
+                    patch.object(setup, "wait_for_clock"), \
+                    patch.object(setup, "public_ipv4", return_value="8.8.8.8"), \
+                    patch.object(setup, "configure_dns"), \
                     patch.object(setup, "wait_for_dns", side_effect=RuntimeError("DNS failure")), \
                     patch.object(setup, "instance", return_value=("example.hvn.nz", "admin@example.com")), \
                     patch.object(setup.os, "chown"), patch.object(setup, "run"), \
-                    patch.object(setup, "cleanup_acme") as cleanup, patch.object(setup, "create_containers") as create:
+                    patch.object(setup, "certbot") as certbot, patch.object(setup, "create_containers") as create:
                 with self.assertRaisesRegex(RuntimeError, "DNS failure"):
                     setup.setup()
-            cleanup.assert_called_once()
+            certbot.assert_not_called()
             create.assert_not_called()
             self.assertFalse((root / "os-state/first-run-configured").exists())
 
@@ -79,46 +90,80 @@ class FirstRunSetupTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "clock did not synchronize"):
                 setup.wait_for_clock()
 
-    def test_acme_webroot_waits_until_nginx_serves_expected_content(self):
+    def test_public_ipv4_requires_exactly_one_global_address(self):
+        def interfaces(*addresses):
+            return SimpleNamespace(stdout=json.dumps([{"addr_info": [
+                {"family": "inet", "local": address} for address in addresses]}]))
+        with patch.object(setup, "run", return_value=interfaces("10.0.0.5", "8.8.8.8")):
+            self.assertEqual(setup.public_ipv4(), "8.8.8.8")
+        for addresses in (("10.0.0.5",), ("8.8.8.8", "9.9.9.9")):
+            with self.subTest(addresses=addresses), patch.object(setup, "run", return_value=interfaces(*addresses)):
+                with self.assertRaisesRegex(RuntimeError, "exactly one public IPv4"):
+                    setup.public_ipv4()
+
+    def test_zone_is_authoritative_with_wildcard_and_caa(self):
+        zone = setup.zone_file("example.hvn.nz", "8.8.8.8")
+        self.assertIn("@ SOA ns-example.hvn.nz. hostmaster.example.hvn.nz.", zone)
+        self.assertIn("@ NS ns-example.hvn.nz.", zone)
+        self.assertIn("@ A 8.8.8.8", zone)
+        self.assertIn("* A 8.8.8.8", zone)
+        self.assertIn('@ CAA 0 issuewild "letsencrypt.org"', zone)
+        self.assertNotIn("AAAA", zone)
+
+    def test_knot_only_accepts_localhost_tsig_challenge_updates(self):
+        config = setup.knot_config("example.hvn.nz", "8.8.8.8")
+        self.assertIn("listen: [ 8.8.8.8@53, 127.0.0.1@53 ]", config)
+        for line in ("address: 127.0.0.1", "key: haven-acme", "update-type: TXT",
+                     "update-owner-match: equal", "update-owner-name: [ _acme-challenge ]",
+                     "global-module: mod-rrl/default", 'version: ""'):
+            self.assertIn(line, config)
+        self.assertNotIn("secret", config)
+
+    def test_configure_dns_keeps_tsig_secret_restricted_and_waits_for_answer(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            responses = [SimpleNamespace(returncode=7, stdout=""),
-                         SimpleNamespace(returncode=0, stdout="probe-value")]
-            with patch.object(setup.secrets, "token_hex", side_effect=["filename", "probe-value"]), \
-                    patch.object(setup.subprocess, "run", side_effect=responses), \
-                    patch.object(setup.time, "sleep") as sleep:
-                setup.wait_for_acme_webroot(root)
-            sleep.assert_called_once_with(1)
-            self.assertEqual(list((root / ".well-known/acme-challenge").iterdir()), [])
+            (root / "base/secrets").mkdir(parents=True)
+            (root / "bootstrap").mkdir()
+            answers = [SimpleNamespace(returncode=9, stdout=""), SimpleNamespace(returncode=0, stdout="8.8.8.8\n")]
+            with patch.object(setup, "DNS", root / "bootstrap/dns"), patch.object(setup, "BASE", root / "base"), \
+                    patch.object(setup, "KNOT_CONF", root / "knot.conf"), patch.object(setup, "SYSTEMD", root / "systemd"), \
+                    patch.object(setup.grp, "getgrnam", return_value=SimpleNamespace(gr_gid=0)), \
+                    patch.object(setup.pwd, "getpwnam", return_value=SimpleNamespace(pw_uid=0)), \
+                    patch.object(setup.os, "chown"), patch.object(setup, "run") as run, \
+                    patch.object(setup.subprocess, "run", side_effect=answers), patch.object(setup.time, "sleep"):
+                setup.configure_dns("example.hvn.nz", "8.8.8.8")
+                key = (root / "bootstrap/dns/acme-tsig.conf").read_text()
+                credentials = root / "base/secrets/rfc2136.ini"
+                secret = credentials.read_text().split("dns_rfc2136_secret = ")[1].split()[0]
+                self.assertIn(secret, key)
+                self.assertNotIn(secret, (root / "knot.conf").read_text())
+                self.assertEqual(credentials.stat().st_mode & 0o077, 0)
+                self.assertEqual((root / "bootstrap/dns/acme-tsig.conf").stat().st_mode & 0o007, 0)
+                self.assertIn("BindsTo=srv-haven-bootstrap.mount",
+                              (root / "systemd/knot.service.d/haven.conf").read_text())
+                self.assertIn(("systemctl", "restart", "knot.service"), [call.args for call in run.call_args_list])
+                with self.assertRaisesRegex(RuntimeError, "already exists"):
+                    setup.configure_dns("example.hvn.nz", "8.8.8.8")
 
-    def test_acme_webroot_timeout_removes_probe_and_fails(self):
-        with tempfile.TemporaryDirectory() as directory, \
-                patch.object(setup.time, "monotonic", side_effect=[0, 0, 60]), \
-                patch.object(setup.time, "sleep"), \
-                patch.object(setup.subprocess, "run", return_value=SimpleNamespace(returncode=22, stdout="")):
-            root = Path(directory)
-            with self.assertRaisesRegex(RuntimeError, "did not serve the ACME"):
-                setup.wait_for_acme_webroot(root)
-            self.assertEqual(list((root / ".well-known/acme-challenge").iterdir()), [])
-
-    def test_dns_waits_for_all_three_names_and_the_local_public_address(self):
-        interface = [{"addr_info": [{"family": "inet", "local": "8.8.8.8"}]}]
-        result = SimpleNamespace(stdout=json.dumps(interface))
-        good = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("8.8.8.8", 80))]
-        bad = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("9.9.9.9", 80))]
-        with patch.object(setup, "run", return_value=result), \
-                patch.object(setup.socket, "getaddrinfo", side_effect=[good, good, bad, good, good, good]), \
+    def test_dns_waits_until_delegated_names_resolve_to_this_vm(self):
+        good = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("8.8.8.8", 443))]
+        bad = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("9.9.9.9", 443))]
+        with patch.object(setup.socket, "getaddrinfo", side_effect=[good, bad, good, good]), \
                 patch.object(setup.time, "sleep") as sleep:
-            setup.wait_for_dns("example.hvn.nz")
+            setup.wait_for_dns("example.hvn.nz", "8.8.8.8")
         sleep.assert_called_once_with(15)
 
     def test_dns_timeout_stops_bootstrap(self):
         with patch.object(setup.time, "monotonic", side_effect=[0, 0, 1801]), \
                 patch.object(setup.time, "sleep"), \
-                patch.object(setup, "run", return_value=SimpleNamespace(stdout="[]")), \
                 patch.object(setup.socket, "getaddrinfo", side_effect=socket.gaierror):
-            with self.assertRaisesRegex(RuntimeError, "DNS did not resolve"):
-                setup.wait_for_dns("example.hvn.nz")
+            with self.assertRaisesRegex(RuntimeError, "did not resolve the delegated Haven zone"):
+                setup.wait_for_dns("example.hvn.nz", "8.8.8.8")
+
+    def test_http_only_redirects_haven_names(self):
+        config = setup.nginx_config("example.hvn.nz")
+        self.assertIn("server_name example.hvn.nz *.example.hvn.nz;\n        return 301 https://$host$request_uri;", config)
+        self.assertNotIn("acme-challenge", config)
 
     def test_service_gates_start_and_stops_containers_on_failure(self):
         with tempfile.TemporaryDirectory() as directory, \
@@ -130,7 +175,7 @@ class FirstRunSetupTests(unittest.TestCase):
         self.assertIn("--verify-mount", unit)
         self.assertIn("--verify-sacred-mount", unit)
         self.assertIn("ExecStopPost=", unit)
-        self.assertIn("is-active --quiet haven-pilot.service", renewal)
+        self.assertIn("is-active --quiet haven-pilot.service\nExecStartPre=/usr/bin/systemctl is-active --quiet knot.service", renewal)
         self.assertNotIn("Requires=haven-pilot.service", renewal)
 
     def test_initial_claim_waits_for_healthy_trusted_https(self):
@@ -255,8 +300,8 @@ class FirstRunSetupTests(unittest.TestCase):
                 patch.object(setup, "run") as run:
             setup.renew(dry_run=True)
         certbot.assert_called_once_with("renew", "--dry-run")
-        self.assertEqual(run.call_args_list, [unittest.mock.call("systemctl", "is-active", "--quiet",
-                                                                  "haven-pilot.service")])
+        self.assertEqual(run.call_args_list, [unittest.mock.call("systemctl", "is-active", "--quiet", unit)
+                                              for unit in ("haven-pilot.service", "knot.service")])
 
 
 if __name__ == "__main__":

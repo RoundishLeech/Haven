@@ -86,19 +86,20 @@ Both disks may contain sensitive material: `.env` files, credentials, identity s
 
 ## Pilot networking, naming and first run
 
-The pilot uses a single shared Docker bridge network for NGINX, Authentik, FirstRun and future application containers. Only NGINX publishes host ports. Containers on the shared network can communicate directly, including with databases; this is not a database isolation boundary. NGINX uses Docker's network DNS and dynamic upstream resolution for FirstRun. Authentik's unconfigured setup interface and the `auth` and `files` routes are not publicly exposed. Application routes and Authentik-protected access are not implemented.
+The pilot uses a single shared Docker bridge network for NGINX, Authentik, FirstRun and future application containers. Only NGINX publishes host ports. Containers on the shared network can communicate directly, including with databases; this is not a database isolation boundary. NGINX uses Docker's network DNS and dynamic upstream resolution for FirstRun. Authentik's unconfigured setup interface is not publicly exposed, and the `auth` route is available only after a successful claim. Application routes and Authentik-protected access are not implemented.
 
-The operator controls `hvn.nz` in Azure DNS. The operator-side controller coordinates DNS updates through Azure's API using narrowly scoped credentials supplied locally; Azure credentials are not placed in guest user-data. The controller's Voyager status exposes VM IP addresses, and its create operation uses local `.env` Azure configuration to create IPv4 records. This Azure integration has not yet been verified against the live account. Publish only address families whose connectivity and security are verified.
+The operator controls `hvn.nz` in Azure DNS. The operator-side controller coordinates DNS updates through Azure's API using narrowly scoped credentials supplied locally; Azure credentials are not placed in guest user-data. The controller's Voyager status exposes VM IP addresses, Its create operation uses local `.env` Azure configuration to delegate the Haven's subdomain to the VM. Its delete operation removes that delegation before deleting the VM. This Azure integration has not yet been verified against the live account. Publish only address families whose connectivity and security are verified.
 
 ```text
 Operator controller                       New Haven VM
   |-- accept final Haven name                  |
   |-- Voyager: create VM with hostname ------->|
   |-- wait for allocated IP                    |-- initialize guest
-  |-- Azure: base, auth and files DNS records   |-- wait for correct DNS
-  |-- report DNS configured and HTTPS URL      |-- generate local ACME/TLS keys
-                                              |-- HTTP-01 on port 80
-                                              |-- obtain Let's Encrypt certificate
+  |-- Azure: ns-<label> A + <label> NS        |-- serve <label>.hvn.nz zone (Knot)
+  |-- report DNS configured and HTTPS URL      |-- wait for delegated DNS
+                                              |-- generate local ACME/TLS keys
+                                              |-- DNS-01 via local Knot (TSIG)
+                                              |-- obtain base + wildcard certificate
   User -- HTTPS + console claim code --------> NGINX -> FirstRun
                                               |-- owner and secret setup
                                               |-- disable FirstRun on completion
@@ -112,9 +113,9 @@ After a successful pilot claim, FirstRun saves the test owner details and genera
 
 The pilot pins Authentik 2026.11.0, NGINX 1.30, PostgreSQL 16 and the FirstRun Python base image by digest. Host packages and packages installed inside the FirstRun image are not pinned.
 
-For a selected Haven name `havenname`, the final base hostname is `havenname.hvn.nz`. Applications can have dedicated hostnames such as `auth.havenname.hvn.nz` and `files.havenname.hvn.nz`; initial TLS coverage includes the base hostname and those two names as certificate subject alternative names. Further applications may require their own hostnames and corresponding DNS and certificate coverage.
+For a selected Haven name `havenname`, the final base hostname is `havenname.hvn.nz`. The operator delegates `havenname.hvn.nz` to an authoritative DNS server on the Haven VM, which owns the zone. Applications use dedicated hostnames such as `auth.havenname.hvn.nz` and `filebrowser.havenname.hvn.nz`. The zone's wildcard A record and a certificate with subject alternative names `havenname.hvn.nz` and `*.havenname.hvn.nz` cover them without per-application DNS or certificate changes. A wildcard covers one label only. For the pilot the zone has one nameserver on the VM, no DNSSEC, and CAA records managed by the guest.
 
-Let's Encrypt supplies certificates. The controller passes the configurable, non-secret ACME contact (default `hosting@hvn.nz`) to the guest. After the controller creates DNS records for the allocated IP, the guest waits for the expected DNS resolution and performs HTTP-01 validation on port 80 through NGINX. ACME account and TLS private keys are generated and retained on the guest; neither Azure credentials nor private keys are passed between the guest and controller. The claim code is generated only after the guest verifies trusted HTTPS locally. A systemd timer checks certificate renewal and reloads NGINX. The combined flow has not been live-tested on Voyager or Azure.
+Let's Encrypt supplies certificates. The controller passes the configurable, non-secret ACME contact (default `hosting@hvn.nz`) to the guest. After the controller delegates the zone to the allocated IP, the guest waits for the expected public resolution. It then performs DNS-01 validation by publishing challenge TXT records in its own zone, using a TSIG key that is accepted only from localhost. ACME account and TLS private keys are generated and retained on the guest; neither Azure credentials nor private keys are passed between the guest and controller. The claim code is generated only after the guest verifies trusted HTTPS locally. A systemd timer checks certificate renewal and reloads NGINX. The combined flow has not been live-tested on Voyager or Azure.
 
 The controller reports DNS configuration and the intended HTTPS URL separately from guest readiness: a created VM or DNS record does not establish successful TLS issuance or FirstRun availability. For the pilot, the operator checks the URL and guest logs; automated guest readiness notification is deferred.
 

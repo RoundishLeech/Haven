@@ -2,6 +2,7 @@ import copy
 import io
 import json
 import unittest
+import unittest.mock
 import urllib.error
 from pathlib import Path
 from unittest.mock import patch
@@ -25,36 +26,107 @@ class AzureClientTests(unittest.TestCase):
         self.client = azure_dns.AzureDNS(CONFIG)
         self.client.token = "token"
 
-    def test_existing_record_blocks(self):
-        responses = [(200, {"name": "hvn.nz"}), (404, None), (200, {})]
+    def record(self, name, kind, etag="e1", **properties):
+        return {"name": name, "type": "Microsoft.Network/dnszones/" + kind, "etag": etag,
+                "properties": properties}
+
+    def zone(self, *pages):
+        base = self.client.zone_url() + "/recordsets?api-version=2018-05-01"
+        responses = [(200, {"name": "hvn.nz"})]
+        for index, page in enumerate(pages):
+            body = {"value": list(page)}
+            if index + 1 < len(pages):
+                body["nextLink"] = base + f"&$skipToken={index + 1}"
+            responses.append((200, body))
+        return responses
+
+    def test_any_record_at_or_below_label_or_nameserver_blocks(self):
+        for name in ("haven1", "auth.haven1", "_acme-challenge.haven1", "ns-haven1"):
+            responses = self.zone([self.record("other", "A")], [self.record(name, "TXT")])
+            with self.subTest(name=name), patch.object(self.client, "get", side_effect=responses):
+                with self.assertRaisesRegex(azure_dns.AzureError, f"TXT {name}.hvn.nz"):
+                    self.client.check_available("haven1")
+
+    def test_unrelated_records_do_not_block(self):
+        responses = self.zone([self.record("@", "NS"), self.record("haven10", "A"),
+                               self.record("xhaven1", "A"), self.record("haven1.other", "A")])
         with patch.object(self.client, "get", side_effect=responses):
-            with self.assertRaisesRegex(azure_dns.AzureError, "AAAA record .* already exists"):
+            self.client.check_available("haven1")
+
+    def test_foreign_page_link_is_rejected(self):
+        responses = [(200, {"name": "hvn.nz"}), (200, {"value": [], "nextLink": "https://evil.example/x"})]
+        with patch.object(self.client, "get", side_effect=responses):
+            with self.assertRaisesRegex(azure_dns.AzureError, "unexpected record set page link"):
                 self.client.check_available("haven1")
 
-    def test_create_records_uses_conditional_put_and_reports_partial_failure(self):
+    def test_delegation_creates_nameserver_address_before_ns_record(self):
         seen = []
         def send(method, url, data=None, headers=None, **kwargs):
-            seen.append((method, url, json.loads(data), headers))
-            if len(seen) == 2:
-                raise azure_dns.AzureError("connection failed")
-            return 201, {"properties": {"ARecords": [{"ipv4Address": "8.8.8.8"}],
-                                        "provisioningState": "Succeeded"}}
-        with patch.object(self.client, "request", side_effect=send):
-            with self.assertRaisesRegex(azure_dns.AzureError, "haven1.hvn.nz.*inspect|haven1.hvn.nz.*Inspect"):
-                self.client.create_records("haven1", "8.8.8.8")
-        self.assertEqual(len(seen), 2)
-        self.assertEqual(seen[0][3]["If-None-Match"], "*")
-        self.assertEqual(seen[0][2]["properties"]["ARecords"], [{"ipv4Address": "8.8.8.8"}])
+            seen.append((url, json.loads(data)["properties"], headers))
+            properties = json.loads(data)["properties"]
+            if "NSRecords" in properties:
+                properties["NSRecords"] = [{"nsdname": "ns-haven1.hvn.nz."}]
+            return 201, {"properties": {**properties, "provisioningState": "Succeeded"}}
+        with patch.object(self.client, "request", side_effect=send), patch("sys.stdout", new_callable=io.StringIO):
+            created = self.client.create_delegation("haven1", "8.8.8.8")
+        self.assertIn("/A/ns-haven1?", seen[0][0])
+        self.assertEqual(seen[0][1]["ARecords"], [{"ipv4Address": "8.8.8.8"}])
+        self.assertIn("/NS/haven1?", seen[1][0])
+        self.assertEqual(seen[1][1]["NSRecords"], [{"nsdname": "ns-haven1.hvn.nz"}])
+        self.assertTrue(all(item[2]["If-None-Match"] == "*" for item in seen))
+        self.assertEqual(created, ["A ns-haven1.hvn.nz -> 8.8.8.8", "NS haven1.hvn.nz -> ns-haven1.hvn.nz"])
 
-    def test_create_all_records(self):
-        response = {"properties": {"ARecords": [{"ipv4Address": "8.8.8.8"}],
-                                   "provisioningState": "Succeeded"}}
-        with patch.object(self.client, "request", return_value=(201, response)) as send, \
+    def test_delegation_failure_reports_confirmed_records(self):
+        responses = [(201, {"properties": {"ARecords": [{"ipv4Address": "8.8.8.8"}],
+                                           "provisioningState": "Succeeded"}}),
+                     azure_dns.AzureError("connection failed")]
+        with patch.object(self.client, "request", side_effect=responses), \
                 patch("sys.stdout", new_callable=io.StringIO):
-            names = self.client.create_records("haven1", "8.8.8.8")
-        self.assertEqual(names, ["haven1.hvn.nz", "auth.haven1.hvn.nz", "files.haven1.hvn.nz"])
-        self.assertEqual(send.call_count, 3)
-        self.assertTrue(all(call.kwargs["headers"]["If-None-Match"] == "*" for call in send.call_args_list))
+            with self.assertRaisesRegex(azure_dns.AzureError,
+                                        "NS haven1.hvn.nz failed.*confirmed records: A ns-haven1"):
+                self.client.create_delegation("haven1", "8.8.8.8")
+
+    def test_teardown_accepts_delegation_and_legacy_records_ns_first(self):
+        records = [self.record("ns-haven1", "A", ARecords=[{"ipv4Address": "8.8.8.8"}]),
+                   self.record("files.haven1", "A", ARecords=[{"ipv4Address": "8.8.8.8"}]),
+                   self.record("haven1", "NS", NSRecords=[{"nsdname": "ns-haven1.hvn.nz."}])]
+        with patch.object(self.client, "get", side_effect=self.zone(records)[1:]):
+            result = self.client.teardown_records("haven1", "8.8.8.8")
+        self.assertEqual([(item["type"], item["name"]) for item in result],
+                         [("NS", "haven1"), ("A", "files.haven1"), ("A", "ns-haven1")])
+
+    def test_teardown_refuses_unexpected_or_mismatched_records(self):
+        cases = (
+            self.record("ns-haven1", "A", ARecords=[{"ipv4Address": "9.9.9.9"}]),
+            self.record("haven1", "NS", NSRecords=[{"nsdname": "ns1.elsewhere.example"}]),
+            self.record("mail.haven1", "MX"),
+            self.record("app.haven1", "A", ARecords=[{"ipv4Address": "8.8.8.8"}]),
+        )
+        for record in cases:
+            with self.subTest(record=record["name"]), \
+                    patch.object(self.client, "get", side_effect=self.zone([record])[1:]):
+                with self.assertRaisesRegex(azure_dns.AzureError, "unexpected DNS record"):
+                    self.client.teardown_records("haven1", "8.8.8.8")
+        with patch.object(self.client, "get", side_effect=self.zone([cases[0]])[1:]):
+            with self.assertRaisesRegex(azure_dns.AzureError, "primary IPv4 is unknown"):
+                self.client.teardown_records("haven1", None)
+
+    def test_delete_records_uses_etags_and_reports_partial_failure(self):
+        records = [{"name": "haven1", "type": "NS", "etag": "n1", "properties": {}},
+                   {"name": "ns-haven1", "type": "A", "etag": "a1", "properties": {}}]
+        with patch.object(self.client, "request", side_effect=[(200, None), azure_dns.AzureError("HTTP 412")]) as send, \
+                patch("sys.stdout", new_callable=io.StringIO):
+            with self.assertRaisesRegex(azure_dns.AzureError, "A ns-haven1.hvn.nz failed.*Deleted: NS haven1.hvn.nz"):
+                self.client.delete_records(records)
+        self.assertEqual([call.kwargs["headers"]["If-Match"] for call in send.call_args_list], ["n1", "a1"])
+        self.assertEqual(send.call_args_list[0].args[0], "DELETE")
+
+    def test_empty_success_body_is_accepted(self):
+        response = unittest.mock.MagicMock(status=200)
+        response.read.return_value = b""
+        response.__enter__.return_value = response
+        with patch.object(self.client.opener, "open", return_value=response):
+            self.assertEqual(self.client.request("DELETE", "https://management.azure.com/x"), (200, None))
 
     def test_azure_http_errors_do_not_expose_secrets(self):
         error = urllib.error.HTTPError("https://example.invalid", 403, CONFIG["AZURE_CLIENT_SECRET"], {}, io.BytesIO())
@@ -79,9 +151,9 @@ class FakeAzure:
         self.calls.append("auth")
     def check_available(self, label):
         self.calls.append(("check", label))
-    def create_records(self, label, address):
+    def create_delegation(self, label, address):
         self.calls.append(("create", label, address))
-        return [label + ".hvn.nz", "auth." + label + ".hvn.nz", "files." + label + ".hvn.nz"]
+        return [f"A ns-{label}.hvn.nz -> {address}", f"NS {label}.hvn.nz -> ns-{label}.hvn.nz"]
 
 
 class DeploymentTests(unittest.TestCase):
@@ -124,10 +196,10 @@ class DeploymentTests(unittest.TestCase):
             haven.deploy(self.request, self.voyager, self.azure)
         self.assertEqual(self.azure.calls, ["auth", ("check", "haven1"), ("check", "haven1"),
                                              ("create", "haven1", "8.8.8.8")])
-        self.assertIn("guest readiness are not verified", output.getvalue())
+        self.assertIn("delegation configured", output.getvalue())
 
     def test_dns_failure_reports_created_vm_no_retry(self):
-        self.azure.create_records = lambda label, address: (_ for _ in ()).throw(azure_dns.AzureError("failed"))
+        self.azure.create_delegation = lambda label, address: (_ for _ in ()).throw(azure_dns.AzureError("failed"))
         with patch.object(haven, "wait_for_ipv4", return_value="8.8.8.8"), \
                 patch("sys.stdout", new_callable=io.StringIO):
             with self.assertRaisesRegex(haven.ControllerError, "VM 42 was created.*Do not repeat create"):
@@ -144,6 +216,12 @@ class DeploymentTests(unittest.TestCase):
         with self.assertRaisesRegex(azure_dns.AzureError, "exists"):
             haven.deploy(self.request, self.voyager, self.azure)
         self.assertEqual(self.voyager.calls, 0)
+
+    def test_label_too_long_for_nameserver_name_prevents_create(self):
+        self.request["hostname"] = "a" * 61 + ".hvn.nz"
+        with self.assertRaisesRegex(haven.ControllerError, "at most 60"):
+            haven.deploy(self.request, self.voyager, self.azure)
+        self.assertEqual((self.voyager.calls, self.azure.calls), (0, []))
 
     def test_wrong_vm_and_private_ip_stop(self):
         self.voyager.catalog["/projects/1/servers"] = [{"id": 43, "name": "haven1.hvn.nz"}]

@@ -6,7 +6,7 @@ This repository is at the concept stage. The architecture below describes projec
 
 ## Initial pilot
 
-The first planned vertical slice is an operator-provisioned pilot VM on Voyager Hosting in New Zealand, using Debian 13. It will provision a hostname such as `haven1.hvn.nz` in Azure DNS and use Let's Encrypt certificates. NGINX, Authentik and a basic file browser will run in containers with private Docker networking. Hosting-provider integrations are to be kept separate; only Voyager is in the pilot scope.
+The first planned vertical slice is an operator-provisioned pilot VM on Voyager Hosting in New Zealand, using Debian 13. It will delegate a subdomain such as `haven1.hvn.nz` from Azure DNS to an authoritative DNS server on the VM, and use a Let's Encrypt base and wildcard certificate. NGINX, Authentik and a basic file browser will run in containers with private Docker networking. Hosting-provider integrations are to be kept separate; only Voyager is in the pilot scope.
 
 The pilot will use separate bootstrap and user disks **without encryption**. It is not for end users or sensitive data. This is a planned pilot, not an implemented service; the immutable guest OS and user-controlled encrypted storage remain project goals. The [pilot controller](controller/README.md) provides catalog preflight and an experimental Voyager creation operation, but does not deploy a complete Haven.
 
