@@ -74,7 +74,14 @@ The design separates services by when their storage is available:
     ├── secrets/                  User-service secrets
     ├── state/                    User-service persistent state
     └── files/                    User files
+        └── photos/               Immich originals (uploads and library)
 ```
+
+Confirmed user-file decisions:
+
+- `files/` is the owner's personal files root. Filestash has read/write access to all of it, including `files/photos/`.
+- Immich keeps its originals in `files/photos/`. Its database, thumbnails, transcoded video and machine-learning cache go in `state/immich/`. Changing Immich-managed files outside Immich can leave its database out of step; the owner has accepted this risk.
+- Each app keeps its persistent state in `state/<app>/` and its secrets in `secrets/<app>/`.
 
 This is the agreed layout and startup boundary, not a claim that all directories or services have been implemented. The pilot initializer mounts the disks at `bootstrap` and `sacred`, installs the Docker runtime on the bootstrap disk, and deploys the pilot First Run and identity containers.
 
