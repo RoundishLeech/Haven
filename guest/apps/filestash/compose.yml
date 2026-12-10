@@ -1,0 +1,22 @@
+name: haven-filestash
+services:
+  filestash:
+    image: docker.io/machines/filestash@sha256:305bba6a2693686fe39101d3992709a5883728ac5d709f66038a79ce06655fe8
+    container_name: haven-app-filestash
+    user: "${APP_UID}:${APP_GID}"
+    # The image's binary is executable only by its own filestash group (GID 1000).
+    group_add: ["1000"]
+    restart: "no"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    env_file: ["${SECRETS}/app.env"]
+    volumes:
+      - {type: bind, source: "${STATE}", target: /app/data, bind: {create_host_path: false}}
+      - {type: bind, source: "${FILES}", target: /files, bind: {create_host_path: false}}
+    networks: [edge]
+    labels: {org.haven.app: filestash}
+networks:
+  # Shared app network created by Haven setup; NGINX holds a fixed address on it.
+  edge:
+    name: haven-apps
+    external: true

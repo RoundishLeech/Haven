@@ -27,8 +27,13 @@ TSIG_KEY = "haven-acme"
 STATE = Path("/var/lib/haven")
 SCRIPTS = Path("/usr/local/lib/haven")
 SYSTEMD = Path("/etc/systemd/system")
+HAVEN_APP_LINK = Path("/usr/local/sbin/haven-app")
 INSTANCE = Path("/etc/haven/instance.json")
 NETWORK = "haven-pilot"
+# Shared private bridge for optional apps; NGINX holds a fixed address so apps can reach it by IP.
+APPS_NETWORK = "haven-apps"
+APPS_SUBNET = "10.249.0.0/24"
+APPS_NGINX_IP = "10.249.0.254"
 NGINX = "nginx:1.30@sha256:755983e0e0e568e4c86297cc91485d7a6f9fb73e42d8a19cdba3eac9e8b8cfc9"
 PYTHON = "python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7"
 POSTGRES = "postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d"
@@ -476,7 +481,22 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 """
+    apps = """[Unit]
+Description=Haven pilot optional apps
+Requires=haven-pilot.service
+After=haven-pilot.service
+BindsTo=haven-pilot.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=1800
+ExecStart=/usr/bin/python3 /usr/local/lib/haven/haven-app.py start-all
+ExecStop=/usr/bin/python3 /usr/local/lib/haven/haven-app.py stop-all
+[Install]
+WantedBy=haven-pilot.service
+"""
     write(SYSTEMD / "haven-pilot.service", service, 0o644)
+    write(SYSTEMD / "haven-apps.service", apps, 0o644)
     write(SYSTEMD / "haven-cert-renew.service", renewal, 0o644)
     write(SYSTEMD / "haven-cert-renew.timer", timer, 0o644)
 
@@ -526,13 +546,19 @@ CMD ["python", "/app/first-run.py"]
               "docker", "build", "-t", "haven-first-run:pilot", "-f",
               str(BASE / "config/Dockerfile"), str(SCRIPTS))
     run("docker", "network", "create", "--label", "org.haven.pilot=true", NETWORK)
+    run("docker", "network", "create", "--label", "org.haven.pilot=true", "--subnet", APPS_SUBNET,
+        "--gateway", "10.249.0.1", APPS_NETWORK)
     create_containers(hostname)
+    run("docker", "network", "connect", "--ip", APPS_NGINX_IP, APPS_NETWORK, "haven-nginx")
+    HAVEN_APP_LINK.unlink(missing_ok=True)
+    HAVEN_APP_LINK.symlink_to(SCRIPTS / "haven-app.py")
     unit_files()
     write(STATE / "first-run-configured", "Haven pilot containers configured.\n")
     run("systemctl", "daemon-reload")
     progress("Starting guest services; database and identity initialization may take several minutes.")
     run("systemctl", "start", "haven-pilot.service")
     run("systemctl", "enable", "haven-pilot.service")
+    run("systemctl", "enable", "--now", "haven-apps.service")
     run("systemctl", "enable", "--now", "haven-cert-renew.timer")
     progress(f"Provisioning complete. Open https://{hostname}/ and use the claim code on this console.")
 

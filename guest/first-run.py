@@ -184,6 +184,11 @@ def provision_app_admin(token, token_path=APP_ADMIN_TOKEN):
                               "authentik_outposts.view_outpost",
                               "authentik_outposts.change_outpost",
                               "authentik_flows.view_flow",
+                              "authentik_providers_oauth2.view_oauth2provider",
+                              "authentik_providers_oauth2.add_oauth2provider",
+                              "authentik_providers_oauth2.change_oauth2provider",
+                              "authentik_providers_oauth2.delete_oauth2provider",
+                              "authentik_providers_oauth2.view_scopemapping",
                           ],
                       })
     authentik_request("POST", f"/api/v3/rbac/roles/{role_id}/add_user/", token, {"pk": user_id})

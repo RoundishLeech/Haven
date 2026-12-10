@@ -1,0 +1,66 @@
+name: haven-immich
+services:
+  server:
+    image: ghcr.io/immich-app/immich-server:v3.4.2@sha256:fc880c1bf665b4aab1e74c15e56ab871225989cd546536e6b77e771869af06bd
+    container_name: haven-app-immich
+    user: "${APP_UID}:${APP_GID}"
+    restart: "no"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    env_file: ["${SECRETS}/app.env"]
+    environment:
+      DB_HOSTNAME: haven-app-immich-postgres
+      DB_USERNAME: immich
+      DB_DATABASE_NAME: immich
+      REDIS_HOSTNAME: haven-app-immich-redis
+      IMMICH_CONFIG_FILE: /config/immich.json
+      IMMICH_MACHINE_LEARNING_ENABLED: "false"
+    volumes:
+      # Originals live in the owner's files; derived media stays in app state.
+      - {type: bind, source: "${PHOTOS}", target: /data, bind: {create_host_path: false}}
+      - {type: bind, source: "${STATE}/thumbs", target: /data/thumbs, bind: {create_host_path: false}}
+      - {type: bind, source: "${STATE}/encoded-video", target: /data/encoded-video, bind: {create_host_path: false}}
+      - {type: bind, source: "${STATE}/profile", target: /data/profile, bind: {create_host_path: false}}
+      - {type: bind, source: "${STATE}/backups", target: /data/backups, bind: {create_host_path: false}}
+      - {type: bind, source: "${SECRETS}/immich.json", target: /config/immich.json, read_only: true, bind: {create_host_path: false}}
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    # Immich reaches Authentik's OIDC endpoints through NGINX on the app network.
+    extra_hosts: ["auth.${HAVEN_HOSTNAME}:10.249.0.254"]
+    networks: [edge]
+    labels: {org.haven.app: immich}
+  postgres:
+    image: ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0@sha256:bcf63357191b76a916ae5eb93464d65c07511da41e3bf7a8416db519b40b1c23
+    container_name: haven-app-immich-postgres
+    user: "${APP_UID}:${APP_GID}"
+    restart: "no"
+    env_file: ["${SECRETS}/app.env"]
+    environment:
+      POSTGRES_USER: immich
+      POSTGRES_DB: immich
+      POSTGRES_INITDB_ARGS: --data-checksums
+    volumes:
+      - {type: bind, source: "${STATE}/postgres", target: /var/lib/postgresql/data, bind: {create_host_path: false}}
+    shm_size: 128mb
+    networks: [edge]
+    labels: {org.haven.app: immich}
+  redis:
+    image: docker.io/valkey/valkey:9@sha256:418652cfb58ef879d4978c33553735d7147016032d5aefaa14c828e611eb9dfd
+    container_name: haven-app-immich-redis
+    user: "${APP_UID}:${APP_GID}"
+    restart: "no"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # Valkey is a disposable job queue here; persistence would need a writable data directory.
+    command: ["valkey-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: redis-cli ping | grep -q PONG || exit 1
+      interval: 10s
+    networks: [edge]
+    labels: {org.haven.app: immich}
+networks:
+  # Shared app network created by Haven setup; NGINX holds a fixed address on it.
+  edge:
+    name: haven-apps
+    external: true

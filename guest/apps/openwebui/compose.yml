@@ -1,0 +1,31 @@
+name: haven-openwebui
+services:
+  openwebui:
+    image: ghcr.io/open-webui/open-webui:v0.14.0-slim@sha256:a1f53f3eef2c36ea9881940691eeed6a99fea48288485b78a8d3eba860814a1e
+    container_name: haven-app-openwebui
+    user: "${APP_UID}:${APP_GID}"
+    restart: "no"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    env_file: ["${SECRETS}/app.env"]
+    environment:
+      HOME: /app/backend/data
+      WEBUI_URL: "https://openwebui.${HAVEN_HOSTNAME}"
+      WEBUI_AUTH_TRUSTED_EMAIL_HEADER: X-Haven-Email
+      WEBUI_AUTH_TRUSTED_NAME_HEADER: X-Haven-Name
+      ENABLE_SIGNUP: "false"
+      ENABLE_OLLAMA_API: "false"
+      OPENAI_API_BASE_URL: https://openrouter.ai/api/v1
+      ANONYMIZED_TELEMETRY: "false"
+      DO_NOT_TRACK: "true"
+      SCARF_NO_ANALYTICS: "true"
+      HF_HUB_OFFLINE: "1"
+    volumes:
+      - {type: bind, source: "${STATE}", target: /app/backend/data, bind: {create_host_path: false}}
+    networks: [edge]
+    labels: {org.haven.app: openwebui}
+networks:
+  # Shared app network created by Haven setup; NGINX holds a fixed address on it.
+  edge:
+    name: haven-apps
+    external: true

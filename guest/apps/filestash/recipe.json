@@ -1,0 +1,10 @@
+{
+  "title": "Filestash",
+  "description": "Personal files",
+  "icon": "filestash.png",
+  "upstream": {"container": "haven-app-filestash", "port": 8334, "health": "/healthz"},
+  "auth": "forward",
+  "blocked_paths": ["/admin"],
+  "client_max_body_size": "10g",
+  "state_dirs": ["state", "state/config"]
+}

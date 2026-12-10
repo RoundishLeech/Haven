@@ -1,0 +1,9 @@
+{
+  "title": "Open WebUI",
+  "description": "AI chat",
+  "icon": "open-webui.png",
+  "upstream": {"container": "haven-app-openwebui", "port": 8080, "health": "/health"},
+  "auth": "forward-header",
+  "client_max_body_size": "100m",
+  "state_dirs": []
+}

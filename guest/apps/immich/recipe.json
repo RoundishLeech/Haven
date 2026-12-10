@@ -1,0 +1,10 @@
+{
+  "title": "Immich",
+  "description": "Photos",
+  "icon": "immich.png",
+  "upstream": {"container": "haven-app-immich", "port": 2283, "health": "/api/server/ping"},
+  "auth": "forward",
+  "oidc": {"redirect_paths": ["/auth/login", "/user-settings"]},
+  "client_max_body_size": "50g",
+  "state_dirs": ["postgres", "thumbs", "encoded-video", "profile", "backups"]
+}
