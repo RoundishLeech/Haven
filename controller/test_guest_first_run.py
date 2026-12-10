@@ -176,12 +176,37 @@ class FirstRunTests(unittest.TestCase):
             None,
         ]
         with patch.object(first_run, "authentik_request", side_effect=results) as request, \
-                patch.object(first_run, "provision_homepage") as homepage:
+                patch.object(first_run, "provision_homepage") as homepage, \
+                patch.object(first_run, "provision_app_admin") as app_admin:
             first_run.provision_owner(FIELDS, USERNAME, PASSWORD, token)
         homepage.assert_called_once_with("test-token")
+        app_admin.assert_called_once_with("test-token")
         self.assertFalse(token.exists())
         self.assertEqual(request.call_args_list[-1].args[:2],
                          ("DELETE", "/api/v3/core/tokens/authentik-bootstrap-token/"))
+
+    def test_app_admin_is_a_limited_service_account_with_root_only_api_token(self):
+        responses = [
+            {"user_pk": 42}, {"pk": "role-id"}, [], None, {},
+            {"key": "root-only-token"}, None,
+        ]
+        token_path = self.directory / "secrets" / "app-admin-token"
+        token_path.parent.mkdir(mode=0o700)
+        with patch.object(first_run, "authentik_request", side_effect=responses) as request:
+            first_run.provision_app_admin("bootstrap-token", token_path)
+        self.assertEqual(token_path.read_text(), "root-only-token\n")
+        self.assertEqual(token_path.stat().st_mode & 0o777, 0o600)
+        service_account = request.call_args_list[0]
+        self.assertEqual(service_account.args[1], "/api/v3/core/users/service_account/")
+        self.assertNotIn("is_superuser", service_account.args[3])
+        global_permissions = request.call_args_list[2].args[3]["permissions"]
+        self.assertIn("authentik_core.add_application", global_permissions)
+        self.assertIn("authentik_providers_proxy.add_proxyprovider", global_permissions)
+        self.assertIn("authentik_outposts.change_outpost", global_permissions)
+        self.assertFalse(any("model" in call.args[3] for call in request.call_args_list
+                             if len(call.args) > 3 and isinstance(call.args[3], dict)))
+        self.assertEqual(request.call_args_list[-1].args[1],
+                         "/api/v3/core/tokens/service-account-haven-app-admin-password/")
 
     def test_owner_api_does_not_revoke_on_failed_verification(self):
         self.provision_patch.stop()

@@ -70,6 +70,7 @@ class FirstRunSetupTests(unittest.TestCase):
         self.assertIn("systemd-timesyncd", calls[1].args)
         self.assertIn("knot", calls[1].args)
         self.assertIn("python3-certbot-dns-rfc2136", calls[1].args)
+        self.assertIn("docker-compose", calls[1].args)
         self.assertEqual(calls[2].args, ("systemctl", "enable", "--now", "systemd-timesyncd.service"))
 
     @unittest.skipUnless(os.geteuid() == 0 and shutil.which("setfacl") and shutil.which("setpriv"),
@@ -154,6 +155,8 @@ class FirstRunSetupTests(unittest.TestCase):
             homepage = next(call for call in run.call_args_list if "haven-homepage" in call.args)
             self.assertIn(setup.HOMEPAGE, homepage.args)
             self.assertNotIn("-p", homepage.args)
+            nginx = next(call for call in run.call_args_list if "haven-nginx" in call.args)
+            self.assertIn("dst=/etc/nginx/apps", " ".join(nginx.args))
 
     def test_dns_failure_does_not_request_certificate_or_create_services(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -259,6 +262,7 @@ class FirstRunSetupTests(unittest.TestCase):
         config = setup.nginx_config("example.hvn.nz")
         self.assertIn("server_name example.hvn.nz *.example.hvn.nz;\n        return 301 https://$host$request_uri;", config)
         self.assertNotIn("acme-challenge", config)
+        self.assertIn("include /etc/nginx/apps/*.conf;", config)
 
     def test_service_gates_start_and_stops_containers_on_failure(self):
         with tempfile.TemporaryDirectory() as directory, \

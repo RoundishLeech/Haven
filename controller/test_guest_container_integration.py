@@ -151,7 +151,7 @@ HTTPServer(('0.0.0.0', 9000), Handler).serve_forever()
         network, postgres, server, worker = (name + "-net", name + "-db", name + "-server", name + "-worker")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for directory in ("postgres", "media", "templates"):
+            for directory in ("postgres", "media", "templates", "app-secrets"):
                 (root / directory).mkdir(mode=0o700)
             for directory in ("media", "templates"):
                 os.chown(root / directory, 1000, 1000)
@@ -216,6 +216,7 @@ HTTPServer(('0.0.0.0', 9000), Handler).serve_forever()
                              "-e", "HAVEN_HOSTNAME=test.hvn.nz",
                              "--mount", setup.mount(guest / "first-run.py", "/app/first-run.py", True),
                              "--mount", setup.mount(token_dir, "/run/haven-bootstrap"),
+                             "--mount", setup.mount(root / "app-secrets", "/sacred/secrets"),
                              setup.PYTHON, "python", "-c",
                              "import importlib.util; s=importlib.util.spec_from_file_location('f','/app/first-run.py'); "
                              "m=importlib.util.module_from_spec(s); s.loader.exec_module(m); "
@@ -223,8 +224,34 @@ HTTPServer(('0.0.0.0', 9000), Handler).serve_forever()
                              "m.provision_owner({'first_name':'Test','surname':'User','external_email':'test@example.com'},"
                              "'test-owner','disposable-test-password')")
             except subprocess.CalledProcessError as error:
-                self.fail(error.stdout + error.stderr)
+                logs = subprocess.run(["docker", "logs", server], text=True, capture_output=True)
+                self.fail(error.stdout + error.stderr + logs.stdout + logs.stderr)
             self.assertFalse((token_dir / "token").exists())
+            app_admin_token = root / "app-secrets/haven-app-admin-token"
+            self.assertTrue(app_admin_token.is_file())
+            self.assertEqual(app_admin_token.stat().st_mode & 0o777, 0o600)
+            app_admin_check = """
+import http.client, json, sys
+token = sys.stdin.read().strip()
+for path in ("/api/v3/core/users/me/", "/api/v3/core/applications/",
+             "/api/v3/providers/proxy/",
+             "/api/v3/outposts/instances/?managed__iexact=goauthentik.io%2Foutposts%2Fembedded"):
+    conn = http.client.HTTPConnection("haven-authentik-server", 9000, timeout=30)
+    conn.request("GET", path, headers={"Host": "auth.test.hvn.nz",
+                 "X-Forwarded-Proto": "https", "Authorization": "Bearer " + token})
+    response = conn.getresponse()
+    content = response.read()
+    assert response.status == 200, (path, response.status, content)
+    if path == "/api/v3/core/users/me/":
+        user = json.loads(content)["user"]
+        assert user["type"] == "service_account" and not user["is_superuser"], user
+"""
+            try:
+                self.command("docker", "run", "--rm", "-i", "--network", network,
+                             setup.PYTHON, "python", "-c", app_admin_check,
+                             input=app_admin_token.read_text())
+            except subprocess.CalledProcessError as error:
+                self.fail(error.stderr)
             self.command("docker", "restart", worker)
             deadline = time.monotonic() + 180
             while time.monotonic() < deadline:

@@ -297,6 +297,7 @@ def nginx_config(hostname):
         ssl_certificate_key /etc/letsencrypt/live/{hostname}/privkey.pem;
         return 404;
     }}
+    include /etc/nginx/apps/*.conf;
 """
     # HTTP never forwards owner details; Haven names only redirect to HTTPS.
     return f"""error_log /dev/stderr notice;
@@ -345,7 +346,8 @@ def install_packages():
     env["DEBIAN_FRONTEND"] = "noninteractive"
     run("apt-get", "-o", "APT::Update::Error-Mode=any", "update", env=env)
     run("apt-get", "install", "-y", "--no-install-recommends",
-        "acl", "certbot", "curl", "knot", "knot-dnsutils", "python3-certbot-dns-rfc2136",
+        "acl", "certbot", "curl", "docker-compose", "knot", "knot-dnsutils",
+        "python3-certbot-dns-rfc2136",
         "systemd-timesyncd", env=env)
     run("systemctl", "enable", "--now", "systemd-timesyncd.service")
 
@@ -431,6 +433,7 @@ def create_containers(hostname):
                   "--mount", mount(BASE / "config/homepage", "/app/config"), HOMEPAGE)
     docker_create("haven-nginx", "-p", "0.0.0.0:80:80", "-p", "0.0.0.0:443:443",
                   "--mount", mount(BASE / "config/nginx.conf", "/etc/nginx/nginx.conf", True),
+                  "--mount", mount(BASE / "config/apps", "/etc/nginx/apps", True),
                   "--mount", mount(BASE / "state/claim", "/var/www/claim", True),
                   "--mount", mount(BASE / "secrets/letsencrypt", "/etc/letsencrypt", True),
                   NGINX)
@@ -488,8 +491,8 @@ def setup():
     if BASE.exists() or BASE.is_symlink():
         raise RuntimeError("first-run directory already exists; refusing to overwrite it")
     BASE.mkdir(mode=0o700)
-    for name in ("config", "config/homepage", "secrets", "state", "state/claim", "state/postgres",
-                 "state/authentik-media", "state/authentik-templates"):
+    for name in ("config", "config/apps", "config/homepage", "secrets", "state", "state/claim",
+                 "state/postgres", "state/authentik-media", "state/authentik-templates"):
         (BASE / name).mkdir(mode=0o700, parents=True, exist_ok=True)
     (BASE / "state/claim").chmod(0o755)
     for name in ("state/authentik-media", "state/authentik-templates", "config/homepage"):
