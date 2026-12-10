@@ -1,6 +1,7 @@
 """Opt-in local container integration test; no public ports or real credentials."""
 
 import importlib.util
+import json
 import os
 import secrets
 import subprocess
@@ -24,6 +25,7 @@ def load(name, file):
 
 setup = load("setup_first_run_integration", "setup-first-run.py")
 first_run = load("first_run_integration", "first-run.py")
+haven_app = load("haven_app_integration", "haven-app.py")
 
 
 @unittest.skipUnless(os.environ.get("HAVEN_CONTAINER_TESTS") == "1", "container integration is opt-in")
@@ -146,12 +148,102 @@ HTTPServer(('0.0.0.0', 9000), Handler).serve_forever()
             self.assertEqual(self.command(*curl, "-b", "authorized=yes", "-o", "/dev/null",
                                           "-w", "%{http_code}", url), "200")
 
+    def test_app_routes_require_sign_in_and_forward_trusted_identity(self):
+        name = "haven-test-" + uuid.uuid4().hex[:12]
+        network, nginx, auth = name + "-net", name + "-nginx", name + "-auth"
+        hostname = "test.hvn.nz"
+        auth_stub = """
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        authorized = 'authorized=yes' in self.headers.get('Cookie', '')
+        self.send_response(200 if authorized else 401)
+        if authorized:
+            self.send_header('X-Authentik-Email', 'owner@example.com')
+            self.send_header('X-Authentik-Name', 'Pilot Owner')
+        self.end_headers()
+HTTPServer(('0.0.0.0', 9000), Handler).serve_forever()
+"""
+        echo = """
+import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = json.dumps({k.lower(): v for k, v in self.headers.items()}).encode()
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(body)
+HTTPServer(('0.0.0.0', %d), Handler).serve_forever()
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.command("docker", "network", "create", network)
+            self.addCleanup(self.cleanup_docker, "network", "rm", network)
+            certdir = root / "letsencrypt/live" / hostname
+            certdir.mkdir(parents=True)
+            self.command("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                         "-keyout", str(certdir / "privkey.pem"), "-out", str(certdir / "fullchain.pem"),
+                         "-subj", "/CN=" + hostname, "-addext",
+                         "subjectAltName=DNS:" + hostname + ",DNS:*." + hostname)
+            (root / "nginx.conf").write_text(setup.nginx_config(hostname))
+            (root / "claim").mkdir(mode=0o755)
+            first_run.write_completed(root / "claim")
+            apps = root / "apps"
+            apps.mkdir()
+            for app in ("filestash", "openwebui"):
+                with patch.object(haven_app, "RECIPES", guest / "apps"):
+                    data = haven_app.recipe(app)
+                (apps / f"{app}.conf").write_text(haven_app.nginx_route(app, data, hostname))
+                upstream = data["upstream"]
+                container = f"{name}-{app}"
+                self.command("docker", "run", "-d", "--name", container, "--network", network,
+                             "--network-alias", upstream["container"], setup.PYTHON,
+                             "python", "-c", echo % upstream["port"])
+                self.addCleanup(self.cleanup_docker, "rm", "-f", container)
+            self.command("docker", "run", "-d", "--name", auth, "--network", network,
+                         "--network-alias", "haven-authentik-server", setup.PYTHON, "python", "-c", auth_stub)
+            self.addCleanup(self.cleanup_docker, "rm", "-f", auth)
+            self.command("docker", "run", "-d", "--name", nginx, "--network", network,
+                         "--mount", setup.mount(root / "nginx.conf", "/etc/nginx/nginx.conf", True),
+                         "--mount", setup.mount(apps, "/etc/nginx/apps", True),
+                         "--mount", setup.mount(root / "claim", "/var/www/claim", True),
+                         "--mount", setup.mount(root / "letsencrypt", "/etc/letsencrypt", True),
+                         setup.NGINX)
+            self.addCleanup(self.cleanup_docker, "rm", "-f", nginx)
+            self.command("docker", "exec", nginx, "nginx", "-t")
+
+            def fetch(app, path="/", *extra):
+                return self.command("docker", "exec", nginx, "curl", "--silent", "--noproxy", "*",
+                                    "--max-time", "10", "--cacert",
+                                    f"/etc/letsencrypt/live/{hostname}/fullchain.pem",
+                                    "--resolve", f"{app}.{hostname}:443:127.0.0.1",
+                                    *extra, f"https://{app}.{hostname}{path}")
+
+            status = ["-o", "/dev/null", "-w", "%{http_code} %{redirect_url}"]
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                result = fetch("openwebui", "/", *status)
+                if result.startswith("302"):
+                    break
+                time.sleep(1)
+            self.assertTrue(result.startswith(
+                f"302 https://openwebui.{hostname}/outpost.goauthentik.io/start?"), result)
+            self.assertTrue(fetch("filestash", "/", *status).startswith("302"))
+            self.assertEqual(fetch("filestash", "/admin/", *status).strip(), "403")
+            self.assertEqual(fetch("filestash", "/admin", "-b", "authorized=yes", *status).strip(), "403")
+            headers = json.loads(fetch("openwebui", "/", "-b", "authorized=yes",
+                                       "-H", "X-Haven-Email: attacker@example.com"))
+            self.assertEqual(headers["x-haven-email"], "owner@example.com")
+            self.assertEqual(headers["x-haven-name"], "Pilot Owner")
+            headers = json.loads(fetch("filestash", "/", "-b", "authorized=yes"))
+            self.assertNotIn("x-haven-email", headers)
+
     def test_authentik_and_postgresql_start_without_published_ports(self):
         name = "haven-test-" + uuid.uuid4().hex[:12]
         network, postgres, server, worker = (name + "-net", name + "-db", name + "-server", name + "-worker")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for directory in ("postgres", "media", "templates"):
+            for directory in ("postgres", "media", "templates", "app-secrets"):
                 (root / directory).mkdir(mode=0o700)
             for directory in ("media", "templates"):
                 os.chown(root / directory, 1000, 1000)
@@ -216,6 +308,7 @@ HTTPServer(('0.0.0.0', 9000), Handler).serve_forever()
                              "-e", "HAVEN_HOSTNAME=test.hvn.nz",
                              "--mount", setup.mount(guest / "first-run.py", "/app/first-run.py", True),
                              "--mount", setup.mount(token_dir, "/run/haven-bootstrap"),
+                             "--mount", setup.mount(root / "app-secrets", "/sacred/secrets"),
                              setup.PYTHON, "python", "-c",
                              "import importlib.util; s=importlib.util.spec_from_file_location('f','/app/first-run.py'); "
                              "m=importlib.util.module_from_spec(s); s.loader.exec_module(m); "
@@ -223,8 +316,51 @@ HTTPServer(('0.0.0.0', 9000), Handler).serve_forever()
                              "m.provision_owner({'first_name':'Test','surname':'User','external_email':'test@example.com'},"
                              "'test-owner','disposable-test-password')")
             except subprocess.CalledProcessError as error:
-                self.fail(error.stdout + error.stderr)
+                logs = subprocess.run(["docker", "logs", server], text=True, capture_output=True)
+                self.fail(error.stdout + error.stderr + logs.stdout + logs.stderr)
             self.assertFalse((token_dir / "token").exists())
+            app_admin_token = root / "app-secrets/haven-app-admin-token"
+            self.assertTrue(app_admin_token.is_file())
+            self.assertEqual(app_admin_token.stat().st_mode & 0o777, 0o600)
+            app_admin_check = """
+import http.client, json, sys
+token = sys.stdin.read().strip()
+for path in ("/api/v3/core/users/me/", "/api/v3/core/applications/",
+             "/api/v3/providers/proxy/",
+             "/api/v3/outposts/instances/?managed__iexact=goauthentik.io%2Foutposts%2Fembedded"):
+    conn = http.client.HTTPConnection("haven-authentik-server", 9000, timeout=30)
+    conn.request("GET", path, headers={"Host": "auth.test.hvn.nz",
+                 "X-Forwarded-Proto": "https", "Authorization": "Bearer " + token})
+    response = conn.getresponse()
+    content = response.read()
+    assert response.status == 200, (path, response.status, content)
+    if path == "/api/v3/core/users/me/":
+        user = json.loads(content)["user"]
+        assert user["type"] == "service_account" and not user["is_superuser"], user
+"""
+            try:
+                self.command("docker", "run", "--rm", "-i", "--network", network,
+                             setup.PYTHON, "python", "-c", app_admin_check,
+                             input=app_admin_token.read_text())
+            except subprocess.CalledProcessError as error:
+                self.fail(error.stderr)
+            record, private = {}, {"oidc_client_id": "haven-immich-test", "oidc_client_secret": "s" * 64}
+            with patch.multiple(haven_app, AUTHENTIK=server, PILOT_NETWORK=network,
+                                APP_ADMIN_TOKEN=app_admin_token, RECIPES=guest / "apps"), \
+                    patch.object(haven_app, "hostname", return_value="test.hvn.nz"), \
+                    patch.object(haven_app, "save_record"):
+                data = haven_app.recipe("immich")
+                haven_app.provision_authentik("immich", data, "test.hvn.nz", record, private)
+                haven_app.provision_authentik("immich", data, "test.hvn.nz", record, private)
+                self.assertIn(record["proxy_provider"], haven_app.embedded_outpost()["providers"])
+                discovery = haven_app.authentik(
+                    "GET", "/application/o/haven-immich-oidc/.well-known/openid-configuration")
+                self.assertEqual(discovery["issuer"], "https://auth.test.hvn.nz/application/o/haven-immich-oidc/")
+                self.assertIn("HS256", discovery["id_token_signing_alg_values_supported"])
+                haven_app.deprovision_authentik("immich", record)
+                self.assertEqual(record, {})
+                self.assertIsNone(haven_app.authentik("GET", "/api/v3/core/applications/haven-immich/",
+                                                      missing_ok=True))
             self.command("docker", "restart", worker)
             deadline = time.monotonic() + 180
             while time.monotonic() < deadline:

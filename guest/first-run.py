@@ -24,6 +24,7 @@ LIFETIME = 15 * 60
 MAX_ATTEMPTS = 5
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 BOOTSTRAP_TOKEN = Path("/run/haven-bootstrap/token")
+APP_ADMIN_TOKEN = Path("/sacred/secrets/haven-app-admin-token")
 HOMEPAGE_FLOWS = ("default-provider-authorization-implicit-consent",
                   "default-provider-invalidation-flow")
 
@@ -151,8 +152,65 @@ def provision_owner(fields, username, password, token_path=BOOTSTRAP_TOKEN):
             or not owner["is_superuser"] or owner["password_device"] is None):
         raise RuntimeError("Authentik owner verification failed")
     provision_homepage(token)
+    provision_app_admin(token)
     authentik_request("DELETE", "/api/v3/core/tokens/authentik-bootstrap-token/", token)
     token_path.unlink()
+
+
+def provision_app_admin(token, token_path=APP_ADMIN_TOKEN):
+    account = authentik_request("POST", "/api/v3/core/users/service_account/", token, {
+        "name": "haven-app-admin", "create_group": False, "expiring": False,
+    })
+    user_id = account.get("user_pk")
+    if not isinstance(user_id, int) or user_id < 1:
+        raise RuntimeError("Authentik returned an invalid app-admin account ID")
+    role = authentik_request("POST", "/api/v3/rbac/roles/", token, {
+        "name": "Haven app operator",
+    })
+    role_id = role.get("pk")
+    if not isinstance(role_id, (int, str)) or not role_id:
+        raise RuntimeError("Authentik returned an invalid app-admin role ID")
+    authentik_request("POST",
+                      f"/api/v3/rbac/permissions/assigned_by_roles/{role_id}/assign/", token, {
+                          "permissions": [
+                              "authentik_core.view_application",
+                              "authentik_core.add_application",
+                              "authentik_core.change_application",
+                              "authentik_core.delete_application",
+                              "authentik_providers_proxy.view_proxyprovider",
+                              "authentik_providers_proxy.add_proxyprovider",
+                              "authentik_providers_proxy.change_proxyprovider",
+                              "authentik_providers_proxy.delete_proxyprovider",
+                              "authentik_outposts.view_outpost",
+                              "authentik_outposts.change_outpost",
+                              "authentik_flows.view_flow",
+                              "authentik_providers_oauth2.view_oauth2provider",
+                              "authentik_providers_oauth2.add_oauth2provider",
+                              "authentik_providers_oauth2.change_oauth2provider",
+                              "authentik_providers_oauth2.delete_oauth2provider",
+                              "authentik_providers_oauth2.view_scopemapping",
+                          ],
+                      })
+    authentik_request("POST", f"/api/v3/rbac/roles/{role_id}/add_user/", token, {"pk": user_id})
+    authentik_request("POST", "/api/v3/core/tokens/", token, {
+        "identifier": "haven-app-admin-api", "intent": "api", "user": user_id,
+        "expiring": False, "description": "Haven app lifecycle operator",
+    })
+    result = authentik_request(
+        "GET", "/api/v3/core/tokens/haven-app-admin-api/view_key/", token)
+    secret = result.get("key")
+    if not isinstance(secret, str) or not secret:
+        raise RuntimeError("Authentik did not return the app-admin API token")
+    fd = os.open(token_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "w", encoding="ascii") as output:
+        output.write(secret + "\n")
+        output.flush()
+        os.fsync(output.fileno())
+    authentik_request(
+        "DELETE",
+        "/api/v3/core/tokens/service-account-haven-app-admin-password/",
+        token,
+    )
 
 
 def homepage_resources(token):
