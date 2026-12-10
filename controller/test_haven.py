@@ -62,6 +62,13 @@ class RequestTests(unittest.TestCase):
             {"ssh_key_ids": [1, 1]},
             {"acme_email": "not-an-email"},
             {"acme_email": "admin@example.com\nother"},
+            {"guest_bundle": {"url": "http://example.com/guest.tar.gz", "sha256": "a" * 64}},
+            {"guest_bundle": {"url": "https://user:pass@example.com/guest.tar.gz", "sha256": "a" * 64}},
+            {"guest_bundle": {"url": "https://example.com:bad/guest.tar.gz", "sha256": "a" * 64}},
+            {"guest_bundle": {"url": "https://example.com/guest.tar.gz#fragment", "sha256": "a" * 64}},
+            {"guest_bundle": {"url": "https://example.com/guest.tar.gz", "sha256": "bad"}},
+            {"guest_bundle": {"url": "https://example.com/guest.tar.gz", "sha256": "A" * 64}},
+            {"guest_bundle": {"url": "https://example.com/guest.tar.gz"}},
             {"disks": {"bootstrap": {"size_gib": 0, "offer_id": 1}}},
         ]
         for changes in cases:
@@ -224,27 +231,30 @@ class PreflightTests(unittest.TestCase):
             ],
         })
 
-    def test_user_data_installs_and_runs_guest_storage_without_credentials(self):
+    def test_user_data_only_carries_bootstrap_and_non_secret_configuration(self):
         user_data = haven.first_boot_user_data(REQUEST)
         self.assertTrue(user_data.startswith("#cloud-config\n"))
         config = json.loads(user_data.removeprefix("#cloud-config\n"))
         guest = Path(__file__).parent.parent / "guest"
         self.assertEqual(config["write_files"], [
-            {"path": f"/usr/local/lib/haven/{name}", "permissions": "0755",
-             "content": (guest / name).read_text()}
-            for name in ("init-storage.py", "setup-runtime.py", "setup-first-run.py", "first-run.py")
-        ] + [{"path": "/etc/systemd/system/haven-first-boot.service", "permissions": "0644",
-              "content": (guest / "haven-first-boot.service").read_text()},
-             {"path": "/etc/haven/instance.json", "permissions": "0644",
-              "content": json.dumps({"hostname": REQUEST["hostname"],
-                                     "acme_email": REQUEST["acme_email"]}) + "\n"}])
+            {"path": "/usr/local/sbin/haven-bootstrap.py", "permissions": "0755",
+             "content": (guest / "bootstrap.py").read_text()},
+            {"path": "/etc/haven/bootstrap.json", "permissions": "0644",
+             "content": json.dumps({"guest_bundle": REQUEST["guest_bundle"], "disks": REQUEST["disks"]}) + "\n"},
+            {"path": "/etc/haven/instance.json", "permissions": "0644",
+             "content": json.dumps({"hostname": REQUEST["hostname"],
+                                    "acme_email": REQUEST["acme_email"]}) + "\n"}])
         self.assertEqual(config["runcmd"], [
-            ["/bin/sh", "-ec", "/usr/bin/python3 /usr/local/lib/haven/init-storage.py 50 20"
-             " && /usr/bin/python3 /usr/local/lib/haven/setup-runtime.py"
-             " && /bin/systemctl daemon-reload"
-             " && /bin/systemctl start --no-block haven-first-boot.service"]
+            ["/usr/bin/python3", "/usr/local/sbin/haven-bootstrap.py"]
         ])
+        self.assertLess(len(user_data.encode("utf-8")), 16384)
         self.assertNotIn("VOYAGER_API_TOKEN", user_data)
+        self.assertNotIn((guest / "setup-first-run.py").read_text(), user_data)
+
+    def test_oversized_bootstrap_is_rejected(self):
+        with patch.object(Path, "read_text", return_value="#!/usr/bin/env python3\n" + "x" * 16384):
+            with self.assertRaisesRegex(haven.ControllerError, "smaller than 16 KiB"):
+                haven.first_boot_user_data(REQUEST)
 
     def test_existing_request_without_acme_email_gets_default(self):
         request = copy.deepcopy(REQUEST)
@@ -456,6 +466,26 @@ class LifecycleTests(unittest.TestCase):
             with self.assertRaisesRegex(haven.ControllerError, "no create request sent"):
                 haven.create(REQUEST, self.client)
         self.assertEqual(self.client.calls, 0)
+
+    def test_legacy_request_can_be_inspected_but_cannot_create_without_bundle(self):
+        request = copy.deepcopy(REQUEST)
+        del request["guest_bundle"]
+        haven.validate_request(request)
+        self.assertEqual(haven.inspect(request, self.client)["servers"], [])
+        with self.assertRaisesRegex(haven.ControllerError, "create requires guest_bundle"):
+            haven.create(request, self.client)
+        self.assertEqual(self.client.calls, 0)
+
+    def test_missing_bundle_stops_before_credentials(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "request.json"
+            request = copy.deepcopy(REQUEST)
+            del request["guest_bundle"]
+            path.write_text(json.dumps(request))
+            with patch.object(haven, "read_env") as credentials, redirect_stderr(io.StringIO()):
+                self.assertEqual(haven.main(["create", str(path), "--env-file", ".env",
+                                             "--hostname", "haven1", "--authorize-create"]), 1)
+            credentials.assert_not_called()
 
     def test_existing_server_blocks_creation(self):
         self.client.catalog["/projects/1/servers"] = [{"id": 99, "name": REQUEST["hostname"]}]
