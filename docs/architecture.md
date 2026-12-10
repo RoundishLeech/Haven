@@ -82,8 +82,9 @@ Confirmed user-file decisions:
 - `files/` is the owner's personal files root. Filestash has read/write access to all of it, including `files/photos/`.
 - Immich keeps its originals in `files/photos/`. Its database, thumbnails, transcoded video and machine-learning cache go in `state/immich/`. Changing Immich-managed files outside Immich can leave its database out of step; the owner has accepted this risk.
 - Each app keeps its persistent state in `state/<app>/` and its secrets in `secrets/<app>/`.
+- The pilot keeps the example 20 GiB sacred disk.
 
-This is the agreed layout and startup boundary, not a claim that all directories or services have been implemented. The pilot initializer mounts the disks at `bootstrap` and `sacred`, installs the Docker runtime on the bootstrap disk, and deploys the pilot First Run and identity containers.
+On fresh pilot VMs, guest setup verifies the disks before creating the sacred layout and the separate non-login Linux accounts `haven-filestash`, `haven-immich` and `haven-openwebui`. The accounts own their own state directories; secrets are root-only. POSIX ACLs grant Filestash read/write access to `files/` and grant Immich traversal of `files/` and read/write access to `files/photos/`. Default ACLs apply to new files and directories under those paths, subject to their creation modes. Open WebUI has no user-file access. These accounts and directories do not install or start apps.
 
 Bootstrap services and their required Compose files, configuration, secrets and persistent state must be available before user-disk unlock. User services can keep their Compose files, configuration, secrets and state on the user disk and start only after it is unlocked and verified. A service's files can be moved between the two layouts as its security or availability needs change, but moving required bootstrap state to the user disk makes that service unavailable until unlock.
 
@@ -113,6 +114,8 @@ Operator controller                       New Haven VM
 ```
 
 The final Haven name is collected by the controller before creating the VM and passed as non-secret user-data; no temporary hostname or controller-to-FirstRun webhook is required. FirstRun collects first name, surname, preferred first name, external email and external mobile, and handles first-provisioning secret generation and storage, not hostname selection. The pilot uses disposable test data because its disks are unencrypted.
+
+OpenRouter is the selected Open WebUI provider. FirstRun accepts an optional disposable OpenRouter API key over HTTPS. It saves the key only to the root-only file `/srv/haven/sacred/secrets/openwebui/openrouter-api-key`, separate from the owner profile, and does not contact OpenRouter.
 
 The pilot claim uses a cryptographically random five-digit, single-use code generated on the guest and displayed only on its restricted VM console, not in user-data or general logs. It expires 15 minutes after the HTTPS UI is ready and locks after five incorrect attempts; expiry and lockout survive restarts and require a fresh deployment. This short code is a temporary workaround, not a substitute for Authentik-based validation in the longer term. FirstRun is a guest container, not the public sign-up or commerce site; it stops after successful completion and the proxy serves a static completion page.
 

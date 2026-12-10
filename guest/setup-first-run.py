@@ -36,6 +36,7 @@ AUTHENTIK = "ghcr.io/goauthentik/server:2026.11.0@sha256:2621c13c611ef730d1c8bbc
 HOMEPAGE = "ghcr.io/gethomepage/homepage:v2.9.1@sha256:62d91aa40aaa6ce04facb0d378d683f0b1e1b55c5d529153ecf589d87e5fd35e"
 CONTAINERS = ("haven-nginx", "haven-first-run", "haven-authentik-server",
               "haven-authentik-worker", "haven-postgresql", "haven-homepage")
+PILOT_APPS = ("filestash", "immich", "openwebui")
 CONSOLE = Path("/dev/console")
 
 
@@ -344,9 +345,32 @@ def install_packages():
     env["DEBIAN_FRONTEND"] = "noninteractive"
     run("apt-get", "-o", "APT::Update::Error-Mode=any", "update", env=env)
     run("apt-get", "install", "-y", "--no-install-recommends",
-        "certbot", "curl", "knot", "knot-dnsutils", "python3-certbot-dns-rfc2136",
+        "acl", "certbot", "curl", "knot", "knot-dnsutils", "python3-certbot-dns-rfc2136",
         "systemd-timesyncd", env=env)
     run("systemctl", "enable", "--now", "systemd-timesyncd.service")
+
+
+def prepare_app_storage():
+    for name in ("config", "secrets", "state", "files", "files/photos"):
+        (SACRED / name).mkdir(mode=0o700)
+
+    accounts = {}
+    for app in PILOT_APPS:
+        name = f"haven-{app}"
+        run("useradd", "--system", "--user-group", "--no-create-home",
+            "--home-dir", "/nonexistent", "--shell", "/usr/sbin/nologin", name)
+        account = accounts[app] = pwd.getpwnam(name)
+        state = SACRED / "state" / app
+        state.mkdir(mode=0o700)
+        os.chown(state, account.pw_uid, account.pw_gid)
+        (SACRED / "secrets" / app).mkdir(mode=0o700)
+
+    filestash = accounts["filestash"].pw_uid
+    immich = accounts["immich"].pw_uid
+    run("setfacl", "-m", f"u:{filestash}:rwx,u:{immich}:--x,d:u:{filestash}:rwx",
+        str(SACRED / "files"))
+    run("setfacl", "-m", f"u:{filestash}:rwx,u:{immich}:rwx,d:u:{filestash}:rwx,d:u:{immich}:rwx",
+        str(SACRED / "files/photos"))
 
 
 def wait_for_clock():
@@ -476,8 +500,9 @@ def setup():
         path = BASE / "config/homepage" / name
         write(path, content)
         os.chown(path, 1000, 1000)
-    provision("Installing DNS, certificate and time-sync packages", install_packages)
+    provision("Installing storage, DNS, certificate and time-sync packages", install_packages)
     verify_disks()
+    provision("Preparing pilot app accounts and sacred storage", prepare_app_storage)
     provision("Waiting for clock synchronization (up to 2 minutes)", wait_for_clock)
     address = public_ipv4()
     provision("Configuring authoritative DNS", configure_dns, hostname, address)
