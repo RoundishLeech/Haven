@@ -260,6 +260,20 @@ def nginx_config(hostname):
             proxy_set_header Upgrade $http_upgrade;
             proxy_set_header Connection $connection_upgrade;
         }}
+        location = /install {{
+            return 302 /install/;
+        }}
+        location /install/ {{
+            if (!-f /var/www/claim/complete.html) {{ return 404; }}
+            auth_request /outpost.goauthentik.io/auth/nginx;
+            error_page 401 = @authentik_signin;
+            auth_request_set $auth_cookie $upstream_http_set_cookie;
+            add_header Set-Cookie $auth_cookie;
+            client_max_body_size 1k;
+            proxy_pass http://unix:/run/haven-install.sock;
+            proxy_set_header Host $host;
+            proxy_set_header X-Forwarded-Proto https;
+        }}
         location /outpost.goauthentik.io {{
             if (!-f /var/www/claim/complete.html) {{ return 404; }}
             set $outpost http://haven-authentik-server:9000;
@@ -437,6 +451,7 @@ def create_containers(hostname):
                   "--env", f"HOMEPAGE_ALLOWED_HOSTS={hostname}",
                   "--mount", mount(BASE / "config/homepage", "/app/config"), HOMEPAGE)
     docker_create("haven-nginx", "-p", "0.0.0.0:80:80", "-p", "0.0.0.0:443:443",
+                  "--mount", mount("/run/haven-install/http.sock", "/run/haven-install.sock", True),
                   "--mount", mount(BASE / "config/nginx.conf", "/etc/nginx/nginx.conf", True),
                   "--mount", mount(BASE / "config/apps", "/etc/nginx/apps", True),
                   "--mount", mount(BASE / "state/claim", "/var/www/claim", True),
@@ -448,6 +463,7 @@ def unit_files():
     service = """[Unit]
 Description=Haven pilot guest services
 Requires=docker.service
+Requires=haven-install.socket
 After=docker.service network-online.target srv-haven-bootstrap.mount srv-haven-sacred.mount
 Wants=network-online.target
 RequiresMountsFor=/srv/haven/bootstrap /srv/haven/sacred
@@ -497,6 +513,31 @@ WantedBy=haven-pilot.service
 """
     write(SYSTEMD / "haven-pilot.service", service, 0o644)
     write(SYSTEMD / "haven-apps.service", apps, 0o644)
+    write(SYSTEMD / "haven-install.socket", """[Unit]
+Description=Haven application installer socket
+Before=haven-pilot.service
+[Socket]
+ListenStream=/run/haven-install/http.sock
+SocketMode=0666
+DirectoryMode=0700
+RemoveOnStop=yes
+[Install]
+WantedBy=sockets.target
+""", 0o644)
+    write(SYSTEMD / "haven-install.service", """[Unit]
+Description=Haven application installer
+Requires=docker.service
+After=docker.service srv-haven-bootstrap.mount srv-haven-sacred.mount
+RequiresMountsFor=/srv/haven/bootstrap /srv/haven/sacred
+BindsTo=docker.service srv-haven-bootstrap.mount srv-haven-sacred.mount
+[Service]
+ExecStartPre=/usr/bin/python3 /usr/local/lib/haven/setup-runtime.py --verify-mount
+ExecStartPre=/usr/bin/python3 /usr/local/lib/haven/setup-runtime.py --verify-sacred-mount
+ExecStart=/usr/bin/python3 /usr/local/lib/haven/haven-install.py
+UMask=0077
+NoNewPrivileges=yes
+TimeoutStopSec=30
+""", 0o644)
     write(SYSTEMD / "haven-cert-renew.service", renewal, 0o644)
     write(SYSTEMD / "haven-cert-renew.timer", timer, 0o644)
 
@@ -517,8 +558,12 @@ def setup():
     (BASE / "state/claim").chmod(0o755)
     for name in ("state/authentik-media", "state/authentik-templates", "config/homepage"):
         os.chown(BASE / name, 1000, 1000)
+    spec = importlib.util.spec_from_file_location("haven_app", Path(__file__).with_name("haven-app.py"))
+    apps = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(apps)
     for name, content in (("settings.yaml", "title: Haven\n"),
-                          ("services.yaml", "[]\n"), ("bookmarks.yaml", "[]\n"),
+                          ("services.yaml", json.dumps([apps.homepage_entry(hostname)]) + "\n"),
+                          ("bookmarks.yaml", "[]\n"),
                           ("widgets.yaml", "[]\n"), ("docker.yaml", "{}\n")):
         path = BASE / "config/homepage" / name
         write(path, content)
@@ -548,13 +593,14 @@ CMD ["python", "/app/first-run.py"]
     run("docker", "network", "create", "--label", "org.haven.pilot=true", NETWORK)
     run("docker", "network", "create", "--label", "org.haven.pilot=true", "--subnet", APPS_SUBNET,
         "--gateway", "10.249.0.1", APPS_NETWORK)
+    unit_files()
+    run("systemctl", "daemon-reload")
+    run("systemctl", "enable", "--now", "haven-install.socket")
     create_containers(hostname)
     run("docker", "network", "connect", "--ip", APPS_NGINX_IP, APPS_NETWORK, "haven-nginx")
     HAVEN_APP_LINK.unlink(missing_ok=True)
     HAVEN_APP_LINK.symlink_to(SCRIPTS / "haven-app.py")
-    unit_files()
     write(STATE / "first-run-configured", "Haven pilot containers configured.\n")
-    run("systemctl", "daemon-reload")
     progress("Starting guest services; database and identity initialization may take several minutes.")
     run("systemctl", "start", "haven-pilot.service")
     run("systemctl", "enable", "haven-pilot.service")

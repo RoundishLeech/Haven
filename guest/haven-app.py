@@ -542,6 +542,14 @@ def immich_admin(private):
         raise AppError("could not create the Immich owner account")
 
 
+def homepage_entry(host):
+    return {"Haven": [{"Install apps": {
+        "href": f"https://{host}/install/",
+        "description": "Install Haven-configured applications",
+        "icon": "mdi-download",
+    }}]}
+
+
 def publish_homepage(host):
     entries = []
     for app in installed():
@@ -551,7 +559,9 @@ def publish_homepage(host):
             entries.append({data["title"]: {"href": f"https://{app}.{host}/",
                                             "description": data["description"],
                                             "icon": data["icon"]}})
-    services = [{"Apps": entries}] if entries else []
+    services = [homepage_entry(host)]
+    if entries:
+        services.append({"Apps": entries})
     write_file(HOMEPAGE_SERVICES, json.dumps(services, indent=2) + "\n", 0o600, HOMEPAGE_UID, HOMEPAGE_UID)
 
 

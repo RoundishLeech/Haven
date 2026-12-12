@@ -20,7 +20,7 @@ STATE = Path("/var/lib/haven")
 SCRIPTS = Path("/usr/local/lib/haven")
 UNIT = Path("/etc/systemd/system/haven-first-boot.service")
 REQUIRED = {"init-storage.py", "setup-runtime.py", "setup-first-run.py",
-            "first-run.py", "haven-first-boot.service"}
+            "first-run.py", "haven-app.py", "haven-install.py", "haven-first-boot.service"}
 
 
 def https_url(url):

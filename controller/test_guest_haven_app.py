@@ -68,9 +68,15 @@ class HavenAppTests(unittest.TestCase):
         self.install_record("immich", published=False)
         haven_app.publish_homepage("test.hvn.nz")
         services = json.loads((self.root / "homepage/services.yaml").read_text())
-        self.assertEqual(list(services[0]["Apps"][0]), ["Filestash"])
-        self.assertEqual(services[0]["Apps"][0]["Filestash"]["href"], "https://filestash.test.hvn.nz/")
-        self.assertEqual(len(services[0]["Apps"]), 1)
+        self.assertEqual(services[0]["Haven"][0]["Install apps"]["href"], "https://test.hvn.nz/install/")
+        self.assertEqual(list(services[1]["Apps"][0]), ["Filestash"])
+        self.assertEqual(services[1]["Apps"][0]["Filestash"]["href"], "https://filestash.test.hvn.nz/")
+        self.assertEqual(len(services[1]["Apps"]), 1)
+
+    def test_homepage_keeps_install_link_without_published_apps(self):
+        haven_app.publish_homepage("test.hvn.nz")
+        services = json.loads((self.root / "homepage/services.yaml").read_text())
+        self.assertEqual(services, [haven_app.homepage_entry("test.hvn.nz")])
 
     def test_secrets_are_preserved_on_reinstall(self):
         (self.root / "sacred/secrets/immich").mkdir(parents=True)

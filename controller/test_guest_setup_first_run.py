@@ -151,12 +151,20 @@ class FirstRunSetupTests(unittest.TestCase):
             self.assertEqual((root / "bootstrap/secrets/authentik.env").stat().st_mode & 0o077, 0)
             self.assertTrue((root / "bootstrap/secrets/first-run/token").is_file())
             self.assertFalse((root / "bootstrap/secrets/authentik-worker.env").exists())
-            self.assertEqual((root / "bootstrap/config/homepage/services.yaml").read_text(), "[]\n")
+            services = json.loads((root / "bootstrap/config/homepage/services.yaml").read_text())
+            self.assertEqual(services[0]["Haven"][0]["Install apps"]["href"],
+                             "https://example.hvn.nz/install/")
             homepage = next(call for call in run.call_args_list if "haven-homepage" in call.args)
             self.assertIn(setup.HOMEPAGE, homepage.args)
             self.assertNotIn("-p", homepage.args)
             nginx = next(call for call in run.call_args_list if "haven-nginx" in call.args)
             self.assertIn("dst=/etc/nginx/apps", " ".join(nginx.args))
+            self.assertIn("dst=/run/haven-install.sock,readonly", " ".join(nginx.args))
+            socket_start = next(i for i, call in enumerate(run.call_args_list)
+                                if call.args == ("systemctl", "enable", "--now", "haven-install.socket"))
+            nginx_create = next(i for i, call in enumerate(run.call_args_list)
+                                if "create" in call.args and "haven-nginx" in call.args)
+            self.assertLess(socket_start, nginx_create)
 
     def test_dns_failure_does_not_request_certificate_or_create_services(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -270,12 +278,27 @@ class FirstRunSetupTests(unittest.TestCase):
             setup.unit_files()
             unit = (Path(directory) / "haven-pilot.service").read_text()
             renewal = (Path(directory) / "haven-cert-renew.service").read_text()
+            installer = (Path(directory) / "haven-install.service").read_text()
+            listener = (Path(directory) / "haven-install.socket").read_text()
         self.assertIn("BindsTo=docker.service srv-haven-bootstrap.mount srv-haven-sacred.mount", unit)
         self.assertIn("--verify-mount", unit)
         self.assertIn("--verify-sacred-mount", unit)
         self.assertIn("ExecStopPost=", unit)
         self.assertIn("is-active --quiet haven-pilot.service\nExecStartPre=/usr/bin/systemctl is-active --quiet knot.service", renewal)
         self.assertNotIn("Requires=haven-pilot.service", renewal)
+        self.assertIn("Requires=haven-install.socket", unit)
+        self.assertIn("--verify-sacred-mount", installer)
+        self.assertIn("haven-install.py", installer)
+        self.assertIn("DirectoryMode=0700", listener)
+        self.assertIn("ListenStream=/run/haven-install/http.sock", listener)
+
+    def test_install_route_requires_claim_and_authentik(self):
+        config = setup.nginx_config("example.hvn.nz")
+        location = config.split("location /install/ {", 1)[1].split("\n        }", 1)[0]
+        self.assertIn("if (!-f /var/www/claim/complete.html) { return 404; }", location)
+        self.assertIn("auth_request /outpost.goauthentik.io/auth/nginx;", location)
+        self.assertIn("error_page 401 = @authentik_signin;", location)
+        self.assertIn("proxy_pass http://unix:/run/haven-install.sock;", location)
 
     def test_initial_claim_waits_for_healthy_trusted_https(self):
         with tempfile.TemporaryDirectory() as directory:
