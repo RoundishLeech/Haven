@@ -98,6 +98,8 @@ class BootstrapTests(unittest.TestCase):
         self.assertEqual(bootstrap.UNIT.read_bytes(), (ROOT / "guest/haven-first-boot.service").read_bytes())
         self.assertEqual((bootstrap.SCRIPTS / "first-run.py").read_bytes(),
                          (ROOT / "guest/first-run.py").read_bytes())
+        self.assertEqual((bootstrap.SCRIPTS / "haven-install.py").read_bytes(),
+                         (ROOT / "guest/haven-install.py").read_bytes())
         self.assertEqual([call.args[0] for call in run.call_args_list], [
             [bootstrap.sys.executable, str(bootstrap.SCRIPTS / "init-storage.py"), "50", "20"],
             [bootstrap.sys.executable, str(bootstrap.SCRIPTS / "setup-runtime.py")],

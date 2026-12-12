@@ -14,7 +14,7 @@ The pilot will use separate bootstrap and user disks **without encryption**. It 
 
 - **Self-contained:** Haven runs as a virtual machine that brings together an individual's applications and data. It is intended for both local and hosted environments.
 - **Web and API access:** User-facing access is provided through web applications and APIs. Haven also accepts standard email traffic directly.
-- **Existing open-source applications:** Haven uses existing open-source applications to provide its capabilities, rather than building those applications from scratch.
+- **Existing open-source applications:** A core ethos of Haven is to reuse open-source software, promote maintainers' projects and make good use of their functionality within a preconfigured secure environment, rather than building those applications from scratch.
 - **Immutable operating system:** The VM's operating system is immutable and separate from application runtime dependencies. Docker manages those dependencies as part of the containerized services.
 - **User-controlled encrypted storage:** User data is stored on virtual disks within the VM, encrypted with the user's keys.
 - **Containerized services:** Applications and supporting services run in Docker containers rather than being installed directly into the operating system.
