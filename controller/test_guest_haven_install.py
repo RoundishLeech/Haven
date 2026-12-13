@@ -198,6 +198,38 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(response.status, 400)
             response.read()
 
+    def reset(self, confirm=web.RESET_CONFIRMATION):
+        return self.request("POST", {"csrf": self.installer.token, "action": web.RESET, "confirm": confirm},
+                            Origin="https://test.hvn.nz")
+
+    def test_dev_reset_requires_confirmation_and_blocks_installs(self):
+        (self.root / "jobs/filestash.json").write_text('{"status": "failed"}')
+        self.installer.jobs["filestash"] = {"status": "failed"}
+        self.assertIn('name="confirm"', self.request()[2])
+        with patch.object(web.threading, "Thread") as thread:
+            self.assertEqual(self.reset("no")[0], 400)
+            self.assertEqual(self.reset()[0], 303)
+            self.assertEqual(self.submit()[0], 400)
+            self.assertEqual(self.reset()[0], 400)
+        thread.assert_called_once()
+        self.assertEqual(thread.call_args.kwargs["args"], (web.RESET,))
+        self.assertFalse((self.root / "jobs/filestash.json").exists())
+        page = self.request()[2]
+        self.assertIn("Development reset", page)
+        self.assertIn('http-equiv="refresh"', page)
+        self.assertNotIn("<form", page)
+
+    def test_dev_reset_runs_haven_app_and_restarts_installer(self):
+        (self.root / "scripts/haven-app.py").write_text("import sys\nprint(sys.argv[1:])\n")
+        restarted = []
+        self.installer.restart = lambda: restarted.append(True)
+        self.installer.active = web.RESET
+        self.installer.execute(web.RESET)
+        self.assertEqual((self.root / "jobs/dev-reset.log").read_text().strip(), "['dev-reset']")
+        self.assertEqual(json.loads((self.root / "jobs/dev-reset.json").read_text())["status"], "complete")
+        self.assertEqual(restarted, [True])
+        self.assertIn("Last reset: complete", self.request()[2])
+
     @unittest.skipUnless(os.environ.get("HAVEN_CONTAINER_TESTS") == "1",
                          "container integration is opt-in")
     def test_nginx_auth_gate_and_socket_mount_in_real_container(self):
