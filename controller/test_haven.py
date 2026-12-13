@@ -1,4 +1,5 @@
 import copy
+import http.client
 import io
 import json
 import subprocess
@@ -198,13 +199,75 @@ class PreflightTests(unittest.TestCase):
             with self.assertRaises(haven.ControllerError):
                 client.list_all("/projects/1/ssh_keys")
 
-    def test_http_errors_do_not_include_body_or_token(self):
+    def test_http_errors_report_empty_body_without_token(self):
         client = haven.VoyagerClient("sensitive-token")
         with patch.object(client.opener, "open", side_effect=urllib.error.HTTPError(
                 "https://cloudserver.nz", 403, "sensitive-token", {}, None)):
             with self.assertRaises(haven.ControllerError) as raised:
                 client.get_page("/offers", 1)
-            self.assertEqual(str(raised.exception), "Voyager /offers: HTTP 403")
+            self.assertEqual(str(raised.exception), "Voyager /offers: HTTP 403; response body is empty")
+
+    def test_http_errors_include_validation_body_for_all_endpoints(self):
+        client = haven.VoyagerClient("sensitive-token")
+        body = b'{"errors":{"plan_id":["Plan unavailable"]},"token":"sensitive-token"}'
+        for call in (
+            lambda: client.get_page("/offers", 1),
+            lambda: client.create_server(REQUEST, "bootstrap"),
+            lambda: client.delete_server(42),
+            lambda: client.get_disks(42),
+        ):
+            with self.subTest(call=call):
+                response = io.BytesIO(body)
+                error = urllib.error.HTTPError("https://cloudserver.nz", 400, "Bad request", {}, response)
+                with patch.object(client.opener, "open", side_effect=error) as send:
+                    with self.assertRaises(haven.ControllerError) as raised:
+                        call()
+                message = str(raised.exception)
+                self.assertIn("HTTP 400", message)
+                self.assertIn("Plan unavailable", message)
+                self.assertIn("[REDACTED]", message)
+                self.assertNotIn("sensitive-token", message)
+                self.assertTrue(response.closed)
+                send.assert_called_once()
+
+    def test_http_body_is_bounded_and_terminal_controls_are_escaped(self):
+        client = haven.VoyagerClient("sensitive-token")
+        body = b"\x1b[31m\nBearer other-token \xff" + b"x" * 10000
+        response = io.BytesIO(body)
+        error = urllib.error.HTTPError("https://cloudserver.nz", 400, "Bad request", {}, response)
+        with patch.object(client.opener, "open", side_effect=error):
+            with self.assertRaises(haven.ControllerError) as raised:
+                client.create_server(REQUEST, "bootstrap")
+        message = str(raised.exception)
+        self.assertIn("truncated after 8192 bytes", message)
+        self.assertIn("\\u001b", message)
+        self.assertIn("\\ufffd", message)
+        self.assertNotIn("\x1b", message)
+        self.assertNotIn("\n", message)
+        self.assertNotIn("other-token", message)
+        self.assertLess(len(message), 8500)
+
+    def test_unreadable_error_body_preserves_http_status(self):
+        client = haven.VoyagerClient("test-token")
+        for failure in (OSError("sensitive detail"), http.client.IncompleteRead(b"partial body")):
+            error = urllib.error.HTTPError("https://cloudserver.nz", 400, "Bad request", {}, io.BytesIO())
+            with self.subTest(failure=failure), patch.object(error, "read", side_effect=failure), \
+                    patch.object(client.opener, "open", side_effect=error):
+                with self.assertRaisesRegex(
+                        haven.ControllerError, "HTTP 400; response body could not be read"):
+                    client.create_server(REQUEST, "bootstrap")
+
+    def test_unexpected_success_status_includes_response_body(self):
+        client = haven.VoyagerClient("test-token")
+        for call in (
+            lambda: client.create_server(REQUEST, "bootstrap"),
+            lambda: client.delete_server(42),
+        ):
+            response = io.BytesIO(b'{"message":"Unexpected result"}')
+            response.status = 202
+            with self.subTest(call=call), patch.object(client.opener, "open", return_value=response):
+                with self.assertRaisesRegex(haven.ControllerError, "HTTP 202.*Unexpected result"):
+                    call()
 
     def test_redirect_is_not_followed(self):
         self.assertIsNone(haven.NoRedirect().redirect_request(None, None, 302, "", {}, "https://example.com"))

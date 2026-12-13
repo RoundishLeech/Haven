@@ -3,6 +3,7 @@
 
 import argparse
 import getpass
+import http.client
 import ipaddress
 import json
 import re
@@ -134,6 +135,23 @@ class VoyagerClient:
         self.token = token
         self.opener = urllib.request.build_opener(NoRedirect())
 
+    def http_error(self, message, response):
+        limit = 8192
+        try:
+            body = response.read(limit + 1)
+        except (OSError, http.client.HTTPException):
+            return ControllerError(f"{message}; response body could not be read")
+        if not body:
+            return ControllerError(f"{message}; response body is empty")
+        text = body.decode("utf-8", errors="replace")
+        for token in (self.token, json.dumps(self.token)[1:-1]):
+            text = text.replace(token, "[REDACTED]")
+        text = re.sub(r"(?i)\bbearer[ \t]+\S+", "Bearer [REDACTED]", text)
+        suffix = " [truncated after 8192 bytes]" if len(body) > limit else ""
+        return ControllerError(
+            f"{message}; response body: {json.dumps(text[:limit], ensure_ascii=True)}{suffix}"
+        )
+
     def get_page(self, path, page):
         query = {"page": page}
         if path == "/offers":
@@ -146,7 +164,8 @@ class VoyagerClient:
             with self.opener.open(request, timeout=20) as response:
                 return json.load(response)
         except urllib.error.HTTPError as error:
-            raise ControllerError(f"Voyager {path}: HTTP {error.code}") from error
+            with error:
+                raise self.http_error(f"Voyager {path}: HTTP {error.code}", error) from None
         except (urllib.error.URLError, TimeoutError, OSError):
             raise ControllerError(f"Voyager {path}: connection failed") from None
         except (ValueError, UnicodeError):
@@ -177,10 +196,11 @@ class VoyagerClient:
         try:
             with self.opener.open(http_request, timeout=30) as response:
                 if response.status != 201:
-                    raise ControllerError(f"Voyager create returned HTTP {response.status}")
+                    raise self.http_error(f"Voyager create returned HTTP {response.status}", response)
                 data = json.load(response)
         except urllib.error.HTTPError as error:
-            raise ControllerError(f"Voyager create returned HTTP {error.code}") from None
+            with error:
+                raise self.http_error(f"Voyager create returned HTTP {error.code}", error) from None
         except (urllib.error.URLError, TimeoutError, OSError):
             raise ControllerError("Voyager create connection failed") from None
         except (ValueError, UnicodeError):
@@ -199,10 +219,11 @@ class VoyagerClient:
         try:
             with self.opener.open(request, timeout=30) as response:
                 if response.status != 200:
-                    raise ControllerError(f"Voyager delete returned HTTP {response.status}")
+                    raise self.http_error(f"Voyager delete returned HTTP {response.status}", response)
                 data = json.load(response)
         except urllib.error.HTTPError as error:
-            raise ControllerError(f"Voyager delete returned HTTP {error.code}") from None
+            with error:
+                raise self.http_error(f"Voyager delete returned HTTP {error.code}", error) from None
         except (urllib.error.URLError, TimeoutError, OSError):
             raise ControllerError("Voyager delete connection failed") from None
         except (ValueError, UnicodeError):
@@ -225,7 +246,8 @@ class VoyagerClient:
             with self.opener.open(request, timeout=20) as response:
                 data = json.load(response)
         except urllib.error.HTTPError as error:
-            raise ControllerError(f"Voyager {path}: HTTP {error.code}") from None
+            with error:
+                raise self.http_error(f"Voyager {path}: HTTP {error.code}", error) from None
         except (urllib.error.URLError, TimeoutError, OSError):
             raise ControllerError(f"Voyager {path}: connection failed") from None
         except (ValueError, UnicodeError):

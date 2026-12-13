@@ -23,6 +23,8 @@ python3 controller/haven.py preflight request.json --env-file .env
 
 Preflight checks project access, plan, visible location, Debian 13 image compatibility and additional-disk offers. Catalog availability does not guarantee provisioning. An HTTP 403 is an authorization failure, not an empty catalog. Credentials are sent to the fixed Voyager HTTPS origin; redirects are not followed.
 
+Voyager HTTP errors include the response body on the console, limited to 8 KiB, with empty, unreadable and truncated bodies identified explicitly. The configured Voyager API token and bearer-token strings are redacted; control characters are escaped. Other provider-returned information may be sensitive: inspect it before sharing or saving console output. HTTP diagnostics do not retry requests or change the uncertain-outcome warning for create and delete failures.
+
 ## Guest release packaging
 
 From a checkout of the exact source commit to release, with no guest edits, run:
