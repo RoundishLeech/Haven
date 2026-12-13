@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Authenticated install page behind NGINX; execute only existing haven-app recipes."""
+"""Authenticated install page behind NGINX; execute only existing haven-app recipes or a dev reset."""
 
 import html
 import importlib.util
@@ -19,6 +19,8 @@ app = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(app)
 JOBS = app.BASE / "state/install-jobs"
 SOCKET = "/run/haven-install/http.sock"
+RESET = "dev-reset"
+RESET_CONFIRMATION = "delete-app-data"
 
 
 class Installer:
@@ -29,7 +31,9 @@ class Installer:
         self.lock = threading.Lock()
         self.active = None
         self.jobs = {}
-        for name in app.APPS:
+        # Called after a development reset so systemd restarts the service with the new app list.
+        self.restart = None
+        for name in (*app.APPS, RESET):
             path = self.directory / f"{name}.json"
             if path.exists():
                 job = json.loads(path.read_text(encoding="utf-8"))
@@ -57,6 +61,21 @@ class Installer:
             worker = threading.Thread(target=self.execute, args=(name,), daemon=True)
             worker.start()
 
+    def start_reset(self):
+        app.require_ready()
+        with self.lock:
+            if self.active is not None:
+                raise ValueError("Another job is running. Wait for it to finish.")
+            for name in app.APPS:
+                (self.directory / f"{name}.json").unlink(missing_ok=True)
+                self.jobs.pop(name, None)
+            job = {"status": "running"}
+            self.save(RESET, job)
+            self.jobs[RESET] = job
+            self.active = RESET
+            worker = threading.Thread(target=self.execute, args=(RESET,), daemon=True)
+            worker.start()
+
     def execute(self, name):
         log = self.directory / f"{name}.log"
         try:
@@ -64,7 +83,8 @@ class Installer:
             with os.fdopen(fd, "w", encoding="utf-8") as output:
                 try:
                     result = subprocess.run(
-                        ["/usr/bin/python3", str(app.SCRIPTS / "haven-app.py"), "install", name],
+                        ["/usr/bin/python3", str(app.SCRIPTS / "haven-app.py"),
+                         *([RESET] if name == RESET else ["install", name])],
                         stdout=output, stderr=subprocess.STDOUT, check=False,
                     )
                     status = "complete" if result.returncode == 0 else "failed"
@@ -80,12 +100,21 @@ class Installer:
             self.jobs[name] = job
             self.active = None
             self.save(name, job)
+        if name == RESET and self.restart is not None:
+            self.restart()
 
     def page(self):
         cards = []
         with self.lock:
             jobs = dict(self.jobs)
             running = self.active is not None
+            resetting = self.active == RESET
+        log = html.escape(str(self.directory / (RESET + ".log")))
+        if resetting:
+            return self.document(
+                True, f"<section><h2>Development reset</h2><p>Status: running</p><p>Removing apps, "
+                f"downloading the newest release and reinstalling every app. This can take a long "
+                f"time. The operator can follow <code>{log}</code>.</p></section>")
         for name in app.APPS:
             data = app.recipe(name)
             record = app.load_json(app.record_path(name))
@@ -109,6 +138,27 @@ class Installer:
             cards.append(f'<section><h2>{html.escape(data["title"])}</h2>'
                          f'<p>{html.escape(data["description"])}</p>'
                          f'<p>Status: {html.escape(status)}</p>{detail}{button}</section>')
+        reset_status = jobs.get(RESET, {}).get("status")
+        cards.append(
+            '<section><h2>Development reset</h2><p><strong>Development only. This permanently '
+            'deletes app data.</strong> It removes every optional app (containers, NGINX routes, '
+            'Authentik configuration and Homepage entries), deletes each app\'s state and generated '
+            'secrets, downloads the newest guest-v* release from GitHub, replaces haven-app and the '
+            'app recipes, then installs every app in that release. Personal files are kept. The '
+            'release checksum checks download integrity, not authenticity.</p>'
+            + (f'<p>Last reset: {html.escape(reset_status)}. Log: <code>{log}</code></p>'
+               if reset_status else "")
+            + ("" if running else
+               f'<form method="post" action="/install/">'
+               f'<input type="hidden" name="csrf" value="{self.token}">'
+               f'<input type="hidden" name="action" value="{RESET}">'
+               f'<label><input type="checkbox" name="confirm" value="{RESET_CONFIRMATION}" required> '
+               'I understand that all app data will be deleted</label> '
+               '<button type="submit">Reset apps from latest release</button></form>')
+            + '</section>')
+        return self.document(running, "".join(cards))
+
+    def document(self, running, content):
         refresh = '<meta http-equiv="refresh" content="5">' if running else ""
         return (f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
                 f'<meta name="viewport" content="width=device-width, initial-scale=1">{refresh}'
@@ -116,7 +166,7 @@ class Installer:
                 '<h1>Install Haven apps</h1><p>Installation configures storage, containers, '
                 'Authentik and NGINX. It may take several minutes. You can leave this page '
                 'while installation runs.</p><p><a href="/">Back to Homepage</a></p>'
-                + "".join(cards) + '</main></body></html>')
+                + content + '</main></body></html>')
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -193,13 +243,19 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get("Content-Type", "").split(";")[0] != "application/x-www-form-urlencoded":
                 raise ValueError("Invalid form encoding.")
             fields = urllib.parse.parse_qs(body.decode("ascii"), strict_parsing=True,
-                                          max_num_fields=2)
-            if set(fields) != {"csrf", "app"} or any(len(values) != 1 for values in fields.values()):
+                                          max_num_fields=3)
+            if (set(fields) not in ({"csrf", "app"}, {"csrf", "action", "confirm"})
+                    or any(len(values) != 1 for values in fields.values())):
                 raise ValueError("Invalid form fields.")
             if not secrets.compare_digest(fields["csrf"][0], self.server.installer.token):
                 self.reply(403, "Invalid confirmation token.")
                 return
-            self.server.installer.start(fields["app"][0])
+            if "app" in fields:
+                self.server.installer.start(fields["app"][0])
+            elif fields["action"][0] != RESET or fields["confirm"][0] != RESET_CONFIRMATION:
+                raise ValueError("Confirm the development reset.")
+            else:
+                self.server.installer.start_reset()
         except (ValueError, UnicodeError) as error:
             self.reply(400, html.escape(str(error)))
             return
@@ -223,6 +279,7 @@ def main():
         server.socket = socket.socket(fileno=3)
         server.hostname = app.hostname()
         server.installer = Installer()
+        server.installer.restart = server.shutdown
         server.serve_forever()
 
 
