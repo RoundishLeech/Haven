@@ -109,6 +109,22 @@ class BootstrapTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "already exist"):
             bootstrap.install(self.config)
 
+    def test_provider_device_links_reach_storage_and_invalid_links_stop_before_download(self):
+        disks = {"bootstrap": {"size_gb": 50, "device": "/dev/disk/by-id/virtio-syd-a"},
+                 "sacred": {"size_gb": 20, "device": "/dev/disk/by-id/virtio-syd-b"}}
+        self.assertEqual(bootstrap.storage_args(disks), [
+            "--links", "/dev/disk/by-id/virtio-syd-a", "/dev/disk/by-id/virtio-syd-b", "50", "20"])
+        self.assertEqual(bootstrap.storage_args(self.config["disks"]), ["50", "20"])
+        self.paths()
+        opener = self.stack.enter_context(patch.object(bootstrap.urllib.request, "build_opener"))
+        for device in ("/dev/sdb", "/dev/disk/by-id/virtio-syd-a"):
+            with self.subTest(device=device):
+                bad = {"bootstrap": dict(disks["bootstrap"]), "sacred": dict(disks["sacred"], device=device)}
+                with self.assertRaises(ValueError):
+                    bootstrap.install(dict(self.config, disks=bad))
+        opener.assert_not_called()
+        self.assertFalse(bootstrap.STATE.exists())
+
     def test_checksum_mismatch_never_extracts_installs_or_executes(self):
         self.paths()
         opener = self.stack.enter_context(patch.object(bootstrap.urllib.request, "build_opener")).return_value

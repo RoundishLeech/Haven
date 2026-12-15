@@ -3,6 +3,7 @@
 
 import hashlib
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -19,6 +20,8 @@ CONFIG = Path("/etc/haven/bootstrap.json")
 STATE = Path("/var/lib/haven")
 SCRIPTS = Path("/usr/local/lib/haven")
 UNIT = Path("/etc/systemd/system/haven-first-boot.service")
+# Must match guest/init-storage.py PROVIDER_LINK.
+PROVIDER_LINK = r"/dev/disk/by-id/virtio-[A-Za-z0-9][A-Za-z0-9-]{0,19}"
 REQUIRED = {"init-storage.py", "setup-runtime.py", "setup-first-run.py",
             "first-run.py", "haven-app.py", "haven-install.py", "haven-first-boot.service"}
 
@@ -82,11 +85,26 @@ def unpack(archive, destination):
     return destination / "guest"
 
 
+def storage_args(disks):
+    """Return init-storage.py arguments for Voyager ordered disks or provider volume links."""
+    names = ("bootstrap", "sacred")
+    if all("device" in disks[name] for name in names):
+        sizes = [disks[name]["size_gb"] for name in names]
+        links = [disks[name]["device"] for name in names]
+        if (len(set(links)) != 2 or any(not isinstance(link, str) or not re.fullmatch(PROVIDER_LINK, link)
+                                        for link in links)):
+            raise ValueError("disk devices must be two distinct provider volume links")
+        prefix = ["--links", *links]
+    else:
+        sizes = [disks[name]["size_gib"] for name in names]
+        prefix = []
+    if any(type(size) is not int or size <= 0 for size in sizes):
+        raise ValueError("disk sizes must be positive integers")
+    return prefix + [str(size) for size in sizes]
+
+
 def install(config):
-    for name in ("bootstrap", "sacred"):
-        size = config["disks"][name]["size_gib"]
-        if type(size) is not int or size <= 0:
-            raise ValueError("disk sizes must be positive integers")
+    storage = storage_args(config["disks"])
     if SCRIPTS.exists() or UNIT.exists():
         raise RuntimeError("guest provisioning files already exist; refusing to overwrite")
     STATE.mkdir(parents=True, exist_ok=True)
@@ -101,8 +119,7 @@ def install(config):
     shutil.copyfile(SCRIPTS / "haven-first-boot.service", UNIT)
     UNIT.chmod(0o644)
     for args in (
-        [sys.executable, str(SCRIPTS / "init-storage.py"),
-         str(config["disks"]["bootstrap"]["size_gib"]), str(config["disks"]["sacred"]["size_gib"])],
+        [sys.executable, str(SCRIPTS / "init-storage.py"), *storage],
         [sys.executable, str(SCRIPTS / "setup-runtime.py")],
         ["/bin/systemctl", "daemon-reload"],
         ["/bin/systemctl", "start", "--no-block", "haven-first-boot.service"],

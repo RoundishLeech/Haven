@@ -56,6 +56,43 @@ class DiskInspectionTests(unittest.TestCase):
         with self.assertRaisesRegex(storage.StorageError, "signatures"):
             self.inspect("ext4")
 
+    def test_provider_gb_accepts_decimal_or_binary_size_only(self):
+        def inspect(size, unit):
+            self.disk["size"] = size
+            with patch.object(Path, "resolve", return_value=self.path), \
+                    patch.object(Path, "stat", return_value=SimpleNamespace(st_mode=stat.S_IFBLK)), \
+                    patch.object(Path, "iterdir", return_value=iter([])), \
+                    patch.object(storage, "run", side_effect=lambda *args: json.dumps(
+                        {"blockdevices": [self.disk]}) if args[0] == "lsblk" else ""):
+                return storage.inspect_disk(self.path, 50, unit)
+        for size in (50 * 10**9, 50 * 1024**3):
+            self.assertEqual(inspect(size, "GB"), self.path)
+        for size, unit in ((50 * 10**9, "GiB"), (50 * 10**9 - 1, "GB"), (50 * 1024**3 + 1, "GB")):
+            with self.subTest(size=size, unit=unit), self.assertRaises(storage.StorageError):
+                inspect(size, unit)
+
+
+class ArgumentTests(unittest.TestCase):
+    def test_provider_links_are_validated_and_passed(self):
+        links = ["/dev/disk/by-id/virtio-syd-abc123", "/dev/disk/by-id/virtio-syd-def456"]
+        with patch.object(storage, "initialize") as initialize, \
+                patch.object(storage.sys, "argv", ["init-storage.py", "--links", *links, "50", "20"]):
+            storage.main()
+        initialize.assert_called_once_with([50, 20], tuple(Path(link) for link in links))
+        with patch.object(storage, "initialize") as initialize, \
+                patch.object(storage.sys, "argv", ["init-storage.py", "50", "20"]):
+            storage.main()
+        initialize.assert_called_once_with([50, 20], None)
+        for argv in (["--links", links[0], links[0], "50", "20"],
+                     ["--links", "/dev/sdb", links[1], "50", "20"],
+                     ["--links", links[0] + "x" * 20, links[1], "50", "20"],
+                     ["--links", *links, "50"], ["50", "0"]):
+            with self.subTest(argv=argv), patch.object(storage, "initialize") as initialize, \
+                    patch.object(storage.sys, "argv", ["init-storage.py", *argv]):
+                with self.assertRaises(storage.StorageError):
+                    storage.main()
+                initialize.assert_not_called()
+
 
 class InitializationTests(unittest.TestCase):
     def setUp(self):
@@ -115,6 +152,20 @@ class InitializationTests(unittest.TestCase):
         with self.assertRaisesRegex(storage.StorageError, "already attempted"):
             storage.initialize([50, 20])
         self.assertEqual([cmd[0] for cmd in self.commands].count("mkfs.ext4"), 2)
+
+    def test_provider_links_are_checked_in_provider_units(self):
+        with patch.object(storage, "inspect_disk", side_effect=lambda link, size, unit: link) as inspect:
+            storage.initialize([50, 20], self.links)
+        self.assertEqual([call.args for call in inspect.call_args_list[:2]],
+                         [(self.links[0], 50, "GB"), (self.links[1], 20, "GB")])
+        self.assertTrue((self.state / "storage-ready").is_file())
+
+    def test_missing_provider_link_never_formats(self):
+        with patch.object(storage.time, "sleep") as sleep:
+            with self.assertRaisesRegex(storage.StorageError, "did not appear"):
+                storage.initialize([50, 20], (self.links[0], self.links[0].with_name("absent")))
+        self.assertEqual(sleep.call_count, 450)
+        self.assertFalse(any(cmd[0] == "mkfs.ext4" for cmd in self.commands))
 
     def test_invalid_second_disk_prevents_all_formatting(self):
         with patch.object(storage, "inspect_disk", side_effect=[self.links[0], storage.StorageError("bad disk")]):
