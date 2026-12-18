@@ -27,19 +27,18 @@ Voyager HTTP errors include the response body on the console, limited to 8 KiB, 
 
 ## Guest release packaging
 
-From a checkout of the exact source commit to release, with no guest edits, run:
+Releases are published from `main`. Install the GitHub CLI and run `gh auth login` once with an account that has repository write access. Then, on an up-to-date `main`, run:
 
 ```sh
-python3 tools/build-release.py
-(cd dist && sha256sum --check haven-guest.tar.gz.sha256)
-gh release create TAG dist/haven-guest.tar.gz dist/haven-guest.tar.gz.sha256 \
-  --target COMMIT_SHA --prerelease --title "Haven guest pilot" \
-  --notes "Guest provisioning bundle from COMMIT_SHA; disposable unencrypted pilot only."
+python3 tools/publish-release.py --dry-run
+python3 tools/publish-release.py --request request.json
 ```
 
-Replace `TAG` with a new versioned tag and `COMMIT_SHA` with the full source commit ID. Publishing requires repository write access. The builder uses Python 3 and Git, packages only Git-tracked files under `guest/`, and normalizes archive order, ownership, permissions and timestamps, including the gzip header. It reads tracked files from the working tree; commit guest changes before publishing. Repeating the build from the same contents produces the same archive and checksum. It does not build or bundle container images; the guest still pulls those separately.
+The publisher refuses to run unless the checkout is on `main`, matches `origin/main` after a fetch, and has no uncommitted changes under `guest/` or `tools/`. It selects the next `guest-vX.Y.Z-pilot.N` tag unless `--tag` is given, refuses existing tags, builds with `tools/build-release.py`, and checks the checksum file against the archive. It then creates a pre-release targeting the full `HEAD` commit ID, downloads the published archive to check its SHA-256, and prints the `guest_bundle` settings. With `--request`, it writes them into that request file, which it rewrites as indented JSON. `--dry-run` performs the checks and build without publishing. If the download check fails, the release has already been published; inspect or delete it on GitHub. `haven-app dev-reset` uses the newest `guest-v*` release, including pre-releases, so a new release affects existing pilots that are reset.
 
-The archive and checksum are public release assets. Set `guest_bundle.url` to `https://github.com/RoundishLeech/Haven/releases/download/TAG/haven-guest.tar.gz` and copy the verified hash into `guest_bundle.sha256`. Do not use a moving `latest` URL. A checksum supplied alongside a bundle is not a signature: the operator must trust the source and verify the selected hash. There is no signed-update mechanism.
+The builder can also be run alone with `python3 tools/build-release.py`. It uses Python 3 and Git, packages only Git-tracked files under `guest/`, and normalizes archive order, ownership, permissions and timestamps, including the gzip header. It reads tracked files from the working tree; commit guest changes before publishing. Repeating the build from the same contents produces the same archive and checksum. It does not build or bundle container images; the guest still pulls those separately.
+
+The archive and checksum are public release assets. `guest_bundle.url` is `https://github.com/RoundishLeech/Haven/releases/download/TAG/haven-guest.tar.gz` and `guest_bundle.sha256` is the verified hash. Do not use a moving `latest` URL. A checksum supplied alongside a bundle is not a signature: the operator must trust the source and verify the selected hash. There is no signed-update mechanism.
 
 The cloud-init payload contains only the bootstrap script and non-secret bundle, disk and instance settings; the controller rejects payloads of 16 KiB or more. The bootstrap relies on the Debian image's Python 3 and trusted CA certificates, downloads into a temporary directory with up to three attempts and a 60-second socket timeout, and refuses non-HTTPS redirects. It checks the complete archive's SHA-256 **before extraction or any provisioning script runs**, rejects archive traversal and link entries, and requires the existing provisioning files.
 
