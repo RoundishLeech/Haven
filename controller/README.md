@@ -141,7 +141,7 @@ The prior SQLite inventory is no longer used. Retain any historical inventory se
 
 ## Vultr provider
 
-Vultr support is implemented against the Vultr API v2 documentation and mocked tests. Preflight, create and status have run successfully against a live Vultr account; **delete has not been run against a live Vultr account.** Copy `example-vultr-request.json` and replace the placeholder SSH key and firewall group IDs and the guest bundle. The request contains `region`, `plan`, `os_id` (Debian 13), `sshkey_ids`, `firewall_group_id`, and `disks.bootstrap` and `disks.sacred`, each with `size_gb` and `block_type` (`high_perf` 10-10,000 GB or `storage_opt` 40-40,000 GB). Voyager-only fields are rejected. Add `VULTR_API_KEY` to `.env`; read-only commands without `--env-file` prompt for it. Restrict the key's API access control list to the operator's address in the Vultr portal.
+Vultr support is implemented against the Vultr API v2 documentation and mocked tests. Preflight, create, status and delete have run successfully against a live Vultr account. Copy `example-vultr-request.json` and replace the placeholder SSH key and firewall group IDs and the guest bundle. The request contains `region`, `plan`, `os_id` (Debian 13), `sshkey_ids`, `firewall_group_id`, and `disks.bootstrap` and `disks.sacred`, each with `size_gb` and `block_type` (`high_perf` 10-10,000 GB or `storage_opt` 40-40,000 GB). Voyager-only fields are rejected. Add `VULTR_API_KEY` to `.env`; read-only commands without `--env-file` prompt for it. Restrict the key's API access control list to the operator's address in the Vultr portal.
 
 ```sh
 python3 controller/haven.py validate vultr-request.json
