@@ -24,6 +24,7 @@ def load(name, path):
 
 bootstrap = load("guest_bootstrap", ROOT / "guest/bootstrap.py")
 release = load("build_release", ROOT / "tools/build-release.py")
+publish = load("publish_release", ROOT / "tools/publish-release.py")
 
 
 def archive_bytes(extra=None, missing=None):
@@ -203,6 +204,36 @@ class ReleaseTests(unittest.TestCase):
                 self.assertEqual(set(archive.getnames()), {"guest/" + name for name in bootstrap.REQUIRED})
             unpacked = bootstrap.unpack(first, root / "unpacked")
             self.assertEqual((unpacked / "first-run.py").read_bytes(), (guest / "first-run.py").read_bytes())
+
+
+class PublishReleaseTests(unittest.TestCase):
+    def test_next_tag_increments_highest_pilot_numerically(self):
+        tags = ["guest-v0.1.0-pilot.9", "guest-v0.1.0-pilot.10", "guest-v0.1.0-pilot.2", "guest-vX-test"]
+        self.assertEqual(publish.next_tag(tags), "guest-v0.1.0-pilot.11")
+        with self.assertRaises(publish.ReleaseError):
+            publish.next_tag(["v1.0.0"])
+
+    def test_refuses_branch_other_than_main_before_fetching(self):
+        with patch.object(publish, "git", return_value="feature") as git:
+            with self.assertRaisesRegex(publish.ReleaseError, "switch to main"):
+                publish.check_source()
+        git.assert_called_once_with("rev-parse", "--abbrev-ref", "HEAD")
+
+    def test_refuses_local_main_that_differs_from_origin(self):
+        answers = {("rev-parse", "HEAD"): "a" * 40, ("rev-parse", "origin/main"): "b" * 40}
+        with patch.object(publish, "git", side_effect=lambda *args: answers.get(args, "main")):
+            with self.assertRaisesRegex(publish.ReleaseError, "differs from origin/main"):
+                publish.check_source()
+
+    def test_update_request_replaces_guest_bundle_and_keeps_other_fields(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "request.json"
+            path.write_text(json.dumps({"provider": "vultr", "guest_bundle": {"url": "old", "sha256": "0"}}))
+            publish.update_request(path, "https://example.test/a.tar.gz", "f" * 64)
+            self.assertEqual(json.loads(path.read_text()), {
+                "provider": "vultr",
+                "guest_bundle": {"url": "https://example.test/a.tar.gz", "sha256": "f" * 64},
+            })
 
 
 if __name__ == "__main__":
