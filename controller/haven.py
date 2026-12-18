@@ -3,7 +3,6 @@
 
 import argparse
 import getpass
-import http.client
 import ipaddress
 import json
 import re
@@ -15,45 +14,20 @@ import urllib.request
 import warnings
 from pathlib import Path
 
+import vultr
 from azure_dns import TTL as DNS_TTL, AzureDNS, AzureError
-
-
-class ControllerError(Exception):
-    pass
-
-
-def positive_integer(value, name):
-    if type(value) is not int or value <= 0:
-        raise ControllerError(f"{name} must be a positive integer")
-    return value
-
-
-def exact_fields(value, fields, name):
-    if not isinstance(value, dict) or set(value) != set(fields):
-        raise ControllerError(f"{name} must contain exactly: {', '.join(fields)}")
+from common import (ControllerError, NoRedirect, dns_label, exact_fields, first_boot_user_data,
+                    http_error, pilot_hostname, positive_integer, validate_common)
 
 
 def validate_request(value):
+    if isinstance(value, dict) and value.get("provider") == "vultr":
+        return vultr.validate_request(value)
     fields = ("version", "provider", "hostname", "project_id", "plan_id",
               "location_id", "os_image_version_id", "ssh_key_ids", "disks")
-    if (not isinstance(value, dict) or not set(fields).issubset(value)
-            or set(value) - set(fields) - {"acme_email", "guest_bundle"}):
-        raise ControllerError("request must contain the required fields and optional acme_email, guest_bundle")
-    if type(value["version"]) is not int or value["version"] != 1:
-        raise ControllerError("version must be 1")
+    validate_common(value, fields)
     if value["provider"] != "voyager":
-        raise ControllerError("provider must be voyager")
-    hostname = value["hostname"]
-    label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
-    if (not isinstance(hostname, str) or len(hostname) > 253
-            or not re.fullmatch(rf"{label}(?:\.{label})+", hostname)):
-        raise ControllerError("hostname must be a lowercase ASCII FQDN")
-    email = value.get("acme_email", "hosting@hvn.nz")
-    if (not isinstance(email, str) or len(email) > 254
-            or not re.fullmatch(rf"[A-Za-z0-9.!#$%&'*+/=?^_`{{|}}~-]+@{label}(?:\.{label})+", email, re.IGNORECASE)
-            or email.startswith(".") or ".." in email.split("@")[0]
-            or email.split("@")[0].endswith(".") or len(email.split("@")[0]) > 64):
-        raise ControllerError("acme_email must be a valid ASCII email address")
+        raise ControllerError("provider must be voyager or vultr")
     for field in ("project_id", "plan_id", "location_id", "os_image_version_id"):
         positive_integer(value[field], field)
     keys = value["ssh_key_ids"]
@@ -68,66 +42,7 @@ def validate_request(value):
         exact_fields(disk, ("size_gib", "offer_id"), f"disks.{name}")
         positive_integer(disk["size_gib"], f"disks.{name}.size_gib")
         positive_integer(disk["offer_id"], f"disks.{name}.offer_id")
-    if "guest_bundle" in value:
-        validate_bundle(value["guest_bundle"])
     return value
-
-
-def validate_bundle(bundle):
-    exact_fields(bundle, ("url", "sha256"), "guest_bundle")
-    url = bundle["url"]
-    if (not isinstance(url, str) or len(url) > 2048
-            or any(ord(char) <= 32 or ord(char) >= 127 for char in url)):
-        raise ControllerError("guest_bundle.url must be an ASCII HTTPS URL of at most 2048 characters")
-    try:
-        parsed = urllib.parse.urlsplit(url)
-        port = parsed.port
-    except ValueError:
-        raise ControllerError("guest_bundle.url is invalid") from None
-    if (parsed.scheme != "https" or not parsed.hostname or parsed.username is not None
-            or parsed.password is not None or parsed.fragment or port == 0):
-        raise ControllerError("guest_bundle.url must be HTTPS without credentials or a fragment")
-    if not isinstance(bundle["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", bundle["sha256"]):
-        raise ControllerError("guest_bundle.sha256 must be 64 lowercase hexadecimal characters")
-
-
-def first_boot_user_data(request):
-    if "guest_bundle" not in request:
-        raise ControllerError("create requires guest_bundle with a release URL and SHA-256")
-    validate_bundle(request["guest_bundle"])
-    bootstrap = Path(__file__).resolve().parent.parent / "guest" / "bootstrap.py"
-    try:
-        script = bootstrap.read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
-        raise ControllerError("could not read guest bootstrap; no create request sent") from None
-    if not script.startswith("#!/usr/bin/env python3\n"):
-        raise ControllerError("invalid guest bootstrap; no create request sent")
-    config = {
-        "write_files": [{
-            "path": "/usr/local/sbin/haven-bootstrap.py",
-            "permissions": "0755",
-            "content": script,
-        }, {
-            "path": "/etc/haven/bootstrap.json",
-            "permissions": "0644",
-            "content": json.dumps({"guest_bundle": request["guest_bundle"], "disks": request["disks"]}) + "\n",
-        }, {
-            "path": "/etc/haven/instance.json",
-            "permissions": "0644",
-            "content": json.dumps({"hostname": request["hostname"],
-                                   "acme_email": request.get("acme_email", "hosting@hvn.nz")}) + "\n",
-        }],
-        "runcmd": [["/usr/bin/python3", "/usr/local/sbin/haven-bootstrap.py"]],
-    }
-    user_data = "#cloud-config\n" + json.dumps(config, ensure_ascii=True) + "\n"
-    if len(user_data.encode("utf-8")) >= 16384:
-        raise ControllerError("bootstrap user data must be smaller than 16 KiB; no create request sent")
-    return user_data
-
-
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
 
 
 class VoyagerClient:
@@ -136,21 +51,7 @@ class VoyagerClient:
         self.opener = urllib.request.build_opener(NoRedirect())
 
     def http_error(self, message, response):
-        limit = 8192
-        try:
-            body = response.read(limit + 1)
-        except (OSError, http.client.HTTPException):
-            return ControllerError(f"{message}; response body could not be read")
-        if not body:
-            return ControllerError(f"{message}; response body is empty")
-        text = body.decode("utf-8", errors="replace")
-        for token in (self.token, json.dumps(self.token)[1:-1]):
-            text = text.replace(token, "[REDACTED]")
-        text = re.sub(r"(?i)\bbearer[ \t]+\S+", "Bearer [REDACTED]", text)
-        suffix = " [truncated after 8192 bytes]" if len(body) > limit else ""
-        return ControllerError(
-            f"{message}; response body: {json.dumps(text[:limit], ensure_ascii=True)}{suffix}"
-        )
+        return http_error(message, response, self.token)
 
     def get_page(self, path, page):
         query = {"page": page}
@@ -381,23 +282,6 @@ def create(request, client):
     return server_id
 
 
-def dns_label(hostname):
-    match = re.fullmatch(r"([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.hvn\.nz", hostname)
-    if not match:
-        raise ControllerError("pilot hostname must be a single valid label under hvn.nz")
-    return match.group(1)
-
-
-def pilot_hostname(value):
-    if not isinstance(value, str):
-        raise ControllerError("pilot hostname must be a single valid label under hvn.nz")
-    hostname = value.strip()
-    if "." not in hostname:
-        hostname += ".hvn.nz"
-    dns_label(hostname)
-    return hostname
-
-
 def primary_ipv4(addresses):
     if addresses is None:
         return None
@@ -568,8 +452,10 @@ def delete(request, client, azure, server_id):
     )
 
 
-ENV_KEYS = {"VOYAGER_API_TOKEN", "AZURE_TENANT_ID", "AZURE_SUBSCRIPTION_ID",
+ENV_KEYS = {"VOYAGER_API_TOKEN", "VULTR_API_KEY", "AZURE_TENANT_ID", "AZURE_SUBSCRIPTION_ID",
             "AZURE_RESOURCE_GROUP", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET"}
+CREDENTIALS = {"voyager": ("VOYAGER_API_TOKEN", "Voyager API token"),
+               "vultr": ("VULTR_API_KEY", "Vultr API key")}
 
 
 def read_env(env_file):
@@ -589,19 +475,26 @@ def read_env(env_file):
     return values
 
 
-def read_token(env_file=None):
+def read_token(env_file=None, provider="voyager"):
+    key, name = CREDENTIALS[provider]
     if env_file is not None:
-        token = read_env(env_file).get("VOYAGER_API_TOKEN")
+        token = read_env(env_file).get(key)
     else:
         with warnings.catch_warnings():
             warnings.simplefilter("error", getpass.GetPassWarning)
             try:
-                token = getpass.getpass("Voyager API token: ")
+                token = getpass.getpass(f"{name}: ")
             except getpass.GetPassWarning:
                 raise ControllerError("a terminal with hidden input is required") from None
     if (not token or any(not 33 <= ord(char) <= 126 or char in "'\"" for char in token)):
-        raise ControllerError("a non-empty, unquoted Voyager API token without whitespace is required")
+        raise ControllerError(f"a non-empty, unquoted {name} without whitespace is required")
     return token
+
+
+def provider_client(request, env_file):
+    if request["provider"] == "vultr":
+        return vultr.VultrClient(read_token(env_file, "vultr"))
+    return VoyagerClient(read_token(env_file))
 
 
 def main(argv=None):
@@ -610,8 +503,8 @@ def main(argv=None):
     parser.add_argument("request", type=Path, help="path to a non-secret JSON request")
     parser.add_argument("--authorize-create", action="store_true", help="authorize one billable create")
     parser.add_argument("--authorize-delete", action="store_true", help="authorize one destructive delete")
-    parser.add_argument("--server-id", type=int, help="exact Voyager server ID to delete")
-    parser.add_argument("--env-file", type=Path, help="read Voyager API token from a local env file")
+    parser.add_argument("--server-id", help="exact Voyager server ID or Vultr instance ID to delete")
+    parser.add_argument("--env-file", type=Path, help="read provider and Azure credentials from a local env file")
     parser.add_argument("--hostname", help="Haven label or FQDN for create, status or delete")
     args = parser.parse_args(argv)
     try:
@@ -628,14 +521,15 @@ def main(argv=None):
         if args.command == "delete":
             if not args.authorize_delete:
                 raise ControllerError("delete requires --authorize-delete")
-            positive_integer(args.server_id, "server ID")
+            if args.server_id is None:
+                raise ControllerError("delete requires --server-id")
         if args.env_file is not None and args.command == "validate":
             raise ControllerError("--env-file is not used by validate")
         if args.hostname is not None and args.command not in ("create", "status", "delete"):
             raise ControllerError("--hostname is only valid for create, status or delete")
         if args.command == "create":
             if args.env_file is None:
-                raise ControllerError("create requires --env-file with Voyager and Azure credentials")
+                raise ControllerError("create requires --env-file with provider and Azure credentials")
             if not isinstance(request, dict) or "hostname" not in request:
                 raise ControllerError("request must contain a hostname")
             if args.hostname is None:
@@ -652,24 +546,37 @@ def main(argv=None):
                 raise ControllerError("request must contain a hostname")
             request["hostname"] = pilot_hostname(args.hostname)
         request = validate_request(request)
+        backend = vultr if request["provider"] == "vultr" else sys.modules[__name__]
+        server_id = None
+        if args.command == "delete":
+            if request["provider"] == "vultr":
+                server_id = vultr.server_id(args.server_id)
+            elif not args.server_id.isascii() or not args.server_id.isdigit():
+                raise ControllerError("server ID must be a positive integer")
+            else:
+                server_id = positive_integer(int(args.server_id), "server ID")
         if args.command == "create":
-            first_boot_user_data(request)
+            if request["provider"] == "vultr":
+                vultr.check_user_data(request)
+            else:
+                first_boot_user_data(request)
         if args.command == "preflight":
-            preflight(request, VoyagerClient(read_token(args.env_file)))
+            backend.preflight(request, provider_client(request, args.env_file))
             print("Catalog preflight passed. No resources were created.")
-            print("SSH keys, quotas, pricing, connectivity and provisioning are not verified.")
+            print(("Quotas" if request["provider"] == "vultr" else "SSH keys, quotas")
+                  + ", pricing, connectivity and provisioning are not verified.")
         elif args.command == "validate":
             print("Request is valid. No resources were created.")
         elif args.command == "create":
             azure = AzureDNS(read_env(args.env_file))
-            deploy(request, VoyagerClient(read_token(args.env_file)), azure)
+            backend.deploy(request, provider_client(request, args.env_file), azure)
         elif args.command == "status":
-            print(json.dumps(inspect(request, VoyagerClient(read_token(args.env_file))), indent=2))
+            print(json.dumps(backend.inspect(request, provider_client(request, args.env_file)), indent=2))
         else:
             if args.env_file is None:
-                raise ControllerError("delete requires --env-file with Voyager and Azure credentials")
+                raise ControllerError("delete requires --env-file with provider and Azure credentials")
             azure = AzureDNS(read_env(args.env_file))
-            delete(request, VoyagerClient(read_token(args.env_file)), azure, args.server_id)
+            backend.delete(request, provider_client(request, args.env_file), azure, server_id)
     except (ControllerError, AzureError, OSError, ValueError, EOFError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1

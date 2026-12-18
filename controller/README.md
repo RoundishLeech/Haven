@@ -1,6 +1,6 @@
 # Pilot controller
 
-This Python 3 standard-library CLI validates a non-secret request and uses Voyager to inspect, create and delete a pilot VM. It does not use a local controller inventory. Create sends a small non-secret cloud-init bootstrap that downloads a checksummed guest release to initialize the disks, install Docker and run the guest First Run Process. The controller also creates Azure DNS records. The release-download bootstrap has not been live-tested on Voyager.
+This Python 3 standard-library CLI validates a non-secret request and uses the provider named in its `provider` field, `voyager` or `vultr`, to inspect, create and delete a pilot VM. The Voyager workflow is described first; see [Vultr provider](#vultr-provider) for the differences. It does not use a local controller inventory. Create sends a small non-secret cloud-init bootstrap that downloads a checksummed guest release to initialize the disks, install Docker and run the guest First Run Process. The controller also creates Azure DNS records. The release-download bootstrap has not been live-tested on Voyager.
 
 The pilot disks are unencrypted: **use disposable test data only**. A VM may incur charges, and deleting it may delete its disks and data. Before creating or deleting anything, check pricing, quotas, firewall and network exposure, and the intended SSH key.
 
@@ -139,6 +139,26 @@ Store only disposable data in these apps; both disks are unencrypted. Immich mob
 **Coordinate operators manually:** an inventory check is not a lock, and two independent runs can create duplicates. The script does not retain previous requests or their outcomes. After a timeout, interruption, error or unclear result, do not retry create or delete. Inspect Voyager's inventory and tasks, resolve the outcome manually and confirm it is safe before acting again. An absent server is not proof that an interrupted request will not complete later; contact Voyager if necessary.
 
 The prior SQLite inventory is no longer used. Retain any historical inventory separately; do not delete or edit it to bypass the older controller's guard.
+
+## Vultr provider
+
+Vultr support is implemented against the Vultr API v2 documentation and mocked tests only. **It has not been run against a live Vultr account.** Copy `example-vultr-request.json` and replace the placeholder SSH key and firewall group IDs and the guest bundle. The request contains `region`, `plan`, `os_id` (Debian 13), `sshkey_ids`, `firewall_group_id`, and `disks.bootstrap` and `disks.sacred`, each with `size_gb` and `block_type` (`high_perf` 10-10,000 GB or `storage_opt` 40-40,000 GB). Voyager-only fields are rejected. Add `VULTR_API_KEY` to `.env`; read-only commands without `--env-file` prompt for it. Restrict the key's API access control list to the operator's address in the Vultr portal.
+
+```sh
+python3 controller/haven.py validate vultr-request.json
+python3 controller/haven.py preflight vultr-request.json --env-file .env
+python3 controller/haven.py create vultr-request.json --env-file .env --authorize-create
+python3 controller/haven.py status vultr-request.json --env-file .env
+python3 controller/haven.py delete vultr-request.json --env-file .env --server-id INSTANCE_UUID --authorize-delete
+```
+
+Preflight checks that the region offers each block type and currently lists the plan, that `os_id` is a Debian 13 image, and that the SSH keys and firewall group exist. The firewall group must accept IPv4 UDP 53 and TCP 53, 80 and 443 from any address; preflight rejects any other port open to any address, such as SSH, except ICMP. It does not check IPv6 rules; instances are created with IPv6 disabled. Quotas and prices are not checked.
+
+Create refuses to proceed if an instance labelled with the hostname, or a volume labelled `<hostname> bootstrap` or `<hostname> sacred`, already exists. It creates both block-storage volumes, waits for Vultr to report each `mount_id`, then creates the instance with backups and DDoS protection disabled and the `haven-pilot` tag. The guest receives each volume's `/dev/disk/by-id/virtio-<mount_id>` link in its non-secret first-boot configuration. After the instance is active with a public IPv4, the controller live-attaches both volumes, waits for Vultr to report them attached, and then creates the Azure DNS delegation. The guest waits up to 15 minutes for both links, then checks their size, partitions, holders, mounts and signatures before formatting. Vultr sizes are in GB; the guest accepts a device between the decimal and binary size. Role selection relies on Vultr's documented `mount_id` device link; the link name and attachment behaviour have not been observed on a live Vultr guest. This guest storage support requires a guest release built from this version.
+
+Volume and instance IDs are printed as each create is accepted. Any failure after the first volume create reports the created IDs; **do not repeat create**. Inspect Vultr and delete unwanted resources manually. Stopped instances and detached volumes continue to be billed.
+
+Delete requires the exact instance UUID. It shows the instance, the matching volumes and the DNS records, asks for `DELETE <uuid>`, deletes DNS and waits as described under Teardown, then deletes the instance. After Vultr reports the volumes detached, it deletes both volumes and checks that no matching instance or volume remains. This **permanently deletes both volumes and their data**. It does not verify that billing stopped. Reused SSH keys and firewall groups are not changed.
 
 ## Teardown
 

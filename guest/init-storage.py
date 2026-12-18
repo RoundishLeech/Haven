@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Initialize disposable Voyager pilot disks during first boot."""
+"""Initialize disposable pilot disks during first boot."""
 
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -17,6 +18,8 @@ DISK_LINKS = (
     Path("/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi0-0-2-0"),
     Path("/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi0-0-3-0"),
 )
+# Provider volume links passed with --links, e.g. Vultr's /dev/disk/by-id/virtio-<mount_id>.
+PROVIDER_LINK = r"/dev/disk/by-id/virtio-[A-Za-z0-9][A-Za-z0-9-]{0,19}"
 
 
 class StorageError(Exception):
@@ -30,7 +33,7 @@ def run(*args):
         raise StorageError(f"{args[0]} failed: {error.stderr.strip()}") from None
 
 
-def inspect_disk(path, size_gib):
+def inspect_disk(path, size, unit="GiB"):
     resolved = path.resolve(strict=True)
     if not stat.S_ISBLK(resolved.stat().st_mode):
         raise StorageError(f"{path} is not a block device")
@@ -40,7 +43,12 @@ def inspect_disk(path, size_gib):
     if not isinstance(disks, list) or len(disks) != 1:
         raise StorageError(f"cannot identify {path} uniquely")
     disk = disks[0]
-    if (disk.get("type") != "disk" or disk.get("size") != size_gib * 1024**3
+    if unit == "GiB":
+        expected = disk.get("size") == size * 1024**3
+    else:
+        # Provider "GB" may be decimal or binary; identity comes from the provider's device link.
+        expected = type(disk.get("size")) is int and size * 10**9 <= disk["size"] <= size * 1024**3
+    if (disk.get("type") != "disk" or not expected
             or disk.get("children") or disk.get("mountpoints") not in ([], [None])):
         raise StorageError(f"{path} has unexpected size, type, partitions, holders or mounts")
     kname = disk.get("kname")
@@ -54,7 +62,9 @@ def inspect_disk(path, size_gib):
     return resolved
 
 
-def initialize(sizes):
+def initialize(sizes, links=None):
+    unit = "GiB" if links is None else "GB"
+    links = DISK_LINKS if links is None else links
     state = STATE_DIR
     state.mkdir(parents=True, exist_ok=True)
     marker = state / "storage-initialization-started"
@@ -64,15 +74,21 @@ def initialize(sizes):
     except FileExistsError:
         raise StorageError("storage initialization was already attempted; do not rerun") from None
 
-    links = DISK_LINKS
-    for _ in range(60):
+    # Provider volumes are attached after the instance starts, so allow up to 15 minutes.
+    for _ in range(60 if unit == "GiB" else 450):
         if all(path.exists() for path in links):
             break
         time.sleep(2)
     else:
-        raise StorageError("expected Voyager SCSI target 2 and 3 devices did not appear")
+        if unit == "GiB":
+            raise StorageError("expected Voyager SCSI target 2 and 3 devices did not appear")
+        raise StorageError("expected provider volume devices did not appear: "
+                           + ", ".join(str(link) for link in links))
 
-    devices = [inspect_disk(link, size) for link, size in zip(links, sizes)]
+    def check(link, size):
+        return inspect_disk(link, size) if unit == "GiB" else inspect_disk(link, size, unit)
+
+    devices = [check(link, size) for link, size in zip(links, sizes)]
     if os.stat(devices[0]).st_rdev == os.stat(devices[1]).st_rdev:
         raise StorageError("bootstrap and sacred devices are identical")
 
@@ -92,7 +108,7 @@ def initialize(sizes):
 
     uuids = []
     for role, link, device, size in zip(("bootstrap", "sacred"), links, devices, sizes):
-        if inspect_disk(link, size) != device:
+        if check(link, size) != device:
             raise StorageError(f"{role} device changed during initialization")
         run("mkfs.ext4", "-L", f"haven-{role}", str(device))
         value = run("blkid", "-s", "UUID", "-o", "value", str(device))
@@ -118,9 +134,17 @@ def initialize(sizes):
 
 
 def main():
-    if len(sys.argv) != 3 or any(not value.isdigit() or int(value) <= 0 for value in sys.argv[1:]):
-        raise StorageError("expected positive bootstrap and sacred sizes in GiB")
-    initialize([int(value) for value in sys.argv[1:]])
+    args = sys.argv[1:]
+    links = None
+    if args[:1] == ["--links"]:
+        links = args[1:3]
+        if (len(links) != 2 or len(set(links)) != 2
+                or any(not re.fullmatch(PROVIDER_LINK, link) for link in links)):
+            raise StorageError("expected two distinct provider volume links")
+        links, args = tuple(Path(link) for link in links), args[3:]
+    if len(args) != 2 or any(not value.isascii() or not value.isdigit() or int(value) <= 0 for value in args):
+        raise StorageError("expected positive bootstrap and sacred sizes")
+    initialize([int(value) for value in args], links)
 
 
 if __name__ == "__main__":
