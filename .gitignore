@@ -1,5 +1,29 @@
+# Local secrets and operator files. Never commit keys, certificates, tokens or credentials.
 .env
 .env.*
 !.env.template
+*.pem
+*.key
+*.crt
+*.cer
+*.der
+*.csr
+*.p12
+*.pfx
+*.jks
+*.ppk
+*.kdbx
+id_rsa*
+id_ecdsa*
+id_ed25519*
+haven-pilot
+haven-pilot.pub
+*.sqlite
+*.sqlite3
+*.db
+/request.json
+/*-request.json
+
+# Build output
 __pycache__/
 dist/
