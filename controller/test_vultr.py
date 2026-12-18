@@ -177,6 +177,15 @@ class PreflightTests(Base):
     def test_valid_configuration(self):
         vultr.preflight(REQUEST, self.client)
 
+    def test_accepts_live_api_any_source_and_rejects_public_ssh(self):
+        for rule in self.client.rules[:-1]:
+            rule["source"] = "0.0.0.0/0"
+        vultr.preflight(REQUEST, self.client)
+        self.client.rules.append({"ip_type": "v4", "action": "accept", "protocol": "tcp", "port": "22",
+                                  "subnet": "0.0.0.0", "subnet_size": 0, "source": "0.0.0.0/0"})
+        with self.assertRaisesRegex(haven.ControllerError, "tcp 22"):
+            vultr.preflight(REQUEST, self.client)
+
     def test_rejects_incompatible_account_or_catalog(self):
         for change in (
             lambda c: c.regions[0].update(options=["block_storage_storage_opt"]),

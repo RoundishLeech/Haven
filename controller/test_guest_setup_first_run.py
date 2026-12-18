@@ -72,6 +72,23 @@ class FirstRunSetupTests(unittest.TestCase):
         self.assertIn("python3-certbot-dns-rfc2136", calls[1].args)
         self.assertIn("docker-compose", calls[1].args)
         self.assertEqual(calls[2].args, ("systemctl", "enable", "--now", "systemd-timesyncd.service"))
+        self.assertIn("ufw", calls[1].args)
+
+    def test_firewall_replaces_image_rules_and_allows_only_haven_ipv4_ports(self):
+        with patch.object(setup, "run", return_value=SimpleNamespace(stdout="Status: active\n")) as run:
+            setup.configure_firewall()
+        calls = [call.args for call in run.call_args_list]
+        self.assertEqual(calls[0], ("ufw", "--force", "reset"))
+        self.assertIn(("ufw", "default", "deny", "incoming"), calls)
+        allowed = {(c[3], c[9]) for c in calls if c[:2] == ("ufw", "allow")}
+        self.assertEqual(allowed, {("tcp", "22"), ("udp", "53"), ("tcp", "53"), ("tcp", "80"), ("tcp", "443")})
+        self.assertTrue(all(c[7] == "0.0.0.0/0" for c in calls if c[:2] == ("ufw", "allow")))
+        self.assertIn(("ufw", "logging", "off"), calls)
+        self.assertLess(max(i for i, c in enumerate(calls) if c[:2] == ("ufw", "allow")),
+                        calls.index(("ufw", "--force", "enable")))
+        with patch.object(setup, "run", return_value=SimpleNamespace(stdout="Status: inactive\n")):
+            with self.assertRaisesRegex(RuntimeError, "not active"):
+                setup.configure_firewall()
 
     @unittest.skipUnless(os.geteuid() == 0 and shutil.which("setfacl") and shutil.which("setpriv"),
                          "filesystem permission test needs root, setfacl and setpriv")
@@ -127,6 +144,7 @@ class FirstRunSetupTests(unittest.TestCase):
                     patch.object(setup, "verify_disks"), patch.object(setup, "install_packages"), \
                     patch.object(setup, "prepare_app_storage") as prepare_storage, \
                     patch.object(setup, "wait_for_clock"), \
+                    patch.object(setup, "configure_firewall") as firewall, \
                     patch.object(setup, "public_ipv4", return_value="8.8.8.8"), \
                     patch.object(setup, "configure_dns") as configure, \
                     patch.object(setup, "wait_for_dns") as wait, \
@@ -137,6 +155,7 @@ class FirstRunSetupTests(unittest.TestCase):
                     patch.object(setup, "run") as run:
                 setup.setup()
             prepare_storage.assert_called_once()
+            firewall.assert_called_once()
             configure.assert_called_once_with("example.hvn.nz", "8.8.8.8")
             wait.assert_called_once_with("example.hvn.nz", "8.8.8.8")
             certbot.assert_called_once()
@@ -174,7 +193,7 @@ class FirstRunSetupTests(unittest.TestCase):
                     patch.object(setup, "STATE", root / "os-state"), \
                     patch.object(setup, "verify_disks"), patch.object(setup, "install_packages"), \
                     patch.object(setup, "prepare_app_storage"), \
-                    patch.object(setup, "wait_for_clock"), \
+                    patch.object(setup, "wait_for_clock"), patch.object(setup, "configure_firewall"), \
                     patch.object(setup, "public_ipv4", return_value="8.8.8.8"), \
                     patch.object(setup, "configure_dns"), \
                     patch.object(setup, "wait_for_dns", side_effect=RuntimeError("DNS failure")), \
