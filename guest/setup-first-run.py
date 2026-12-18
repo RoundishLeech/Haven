@@ -42,6 +42,8 @@ HOMEPAGE = "ghcr.io/gethomepage/homepage:v2.9.1@sha256:62d91aa40aaa6ce04facb0d37
 CONTAINERS = ("haven-nginx", "haven-first-run", "haven-authentik-server",
               "haven-authentik-worker", "haven-postgresql", "haven-homepage")
 PILOT_APPS = ("filestash", "immich", "openwebui")
+# Inbound IPv4 the guest serves: SSH, authoritative DNS, HTTP redirect and HTTPS. IPv6 is not published.
+FIREWALL_ALLOW = (("tcp", "22"), ("udp", "53"), ("tcp", "53"), ("tcp", "80"), ("tcp", "443"))
 CONSOLE = Path("/dev/console")
 
 
@@ -367,8 +369,24 @@ def install_packages():
     run("apt-get", "install", "-y", "--no-install-recommends",
         "acl", "certbot", "curl", "docker-compose", "knot", "knot-dnsutils",
         "python3-certbot-dns-rfc2136",
-        "systemd-timesyncd", env=env)
+        "systemd-timesyncd", "ufw", env=env)
     run("systemctl", "enable", "--now", "systemd-timesyncd.service")
+
+
+def configure_firewall():
+    # Replace whatever firewall the provider image shipped with Haven's own rule set.
+    run("ufw", "--force", "reset")
+    run("ufw", "default", "deny", "incoming")
+    run("ufw", "default", "allow", "outgoing")
+    run("ufw", "default", "deny", "routed")
+    for protocol, port in FIREWALL_ALLOW:
+        run("ufw", "allow", "proto", protocol, "from", "any", "to", "0.0.0.0/0", "port", port)
+    # Kernel block logs reach the console and would bury the claim code.
+    run("ufw", "logging", "off")
+    run("ufw", "--force", "enable")
+    run("systemctl", "enable", "ufw.service")
+    if "Status: active" not in run("ufw", "status", capture=True).stdout:
+        raise RuntimeError("host firewall is not active")
 
 
 def prepare_app_storage():
@@ -572,6 +590,7 @@ def setup():
     verify_disks()
     provision("Preparing pilot app accounts and sacred storage", prepare_app_storage)
     provision("Waiting for clock synchronization (up to 2 minutes)", wait_for_clock)
+    provision("Configuring host firewall", configure_firewall)
     address = public_ipv4()
     provision("Configuring authoritative DNS", configure_dns, hostname, address)
     provision("Waiting for public DNS delegation (up to 30 minutes)", wait_for_dns, hostname, address)

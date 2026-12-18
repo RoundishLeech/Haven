@@ -189,7 +189,8 @@ def check_firewall(rules):
             raise ControllerError("Vultr returned invalid firewall rules")
         if rule.get("action", "accept") != "accept":
             continue
-        public = (rule.get("source") in (None, "") and rule.get("subnet_size") == 0)
+        # The live API reports "anywhere" rules with source "0.0.0.0/0" rather than "".
+        public = (rule.get("source") in (None, "", "0.0.0.0/0", "::/0") and rule.get("subnet_size") == 0)
         if not public:
             continue
         key = (rule.get("protocol"), str(rule.get("port", "")))
