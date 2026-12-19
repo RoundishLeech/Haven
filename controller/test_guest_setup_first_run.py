@@ -3,7 +3,6 @@ import io
 import json
 import os
 import shutil
-import socket
 import subprocess
 import tempfile
 import unittest
@@ -270,18 +269,43 @@ class FirstRunSetupTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "already exists"):
                     setup.configure_dns("example.hvn.nz", "8.8.8.8")
 
-    def test_dns_waits_until_delegated_names_resolve_to_this_vm(self):
-        good = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("8.8.8.8", 443))]
-        bad = [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("9.9.9.9", 443))]
-        with patch.object(setup.socket, "getaddrinfo", side_effect=[good, bad, good, good]), \
+    def resolv_conf(self, content):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        path = Path(directory.name) / "resolv.conf"
+        path.write_text(content)
+        return patch.object(setup, "RESOLV_CONF", path)
+
+    def test_dns_waits_until_delegated_names_resolve_via_recursive_dns(self):
+        answers = iter(["9.9.9.9\n", "8.8.8.8\n", "8.8.8.8\n"])
+        queried = []
+
+        def kdig(command, **kwargs):
+            queried.append(command[-3])
+            return SimpleNamespace(returncode=0, stdout=next(answers))
+
+        conf = ("nameserver 127.0.0.1\nnameserver 8.8.8.8\nnameserver 127.0.0.53\n"
+                "nameserver 2001:db8::1\nnameserver 108.61.10.10\nnameserver 108.61.10.10\n")
+        # Hosts-file lookups must not be used: they can map the VM's own FQDN to 127.0.1.1.
+        with self.resolv_conf(conf), \
+                patch.object(setup.subprocess, "run", side_effect=kdig), \
                 patch.object(setup.time, "sleep") as sleep:
             setup.wait_for_dns("example.hvn.nz", "8.8.8.8")
         sleep.assert_called_once_with(15)
+        self.assertEqual(queried, ["@108.61.10.10"] * 3)
+
+    def test_dns_check_requires_an_external_resolver(self):
+        with self.resolv_conf("nameserver 127.0.0.53\nnameserver 8.8.8.8\n"), \
+                patch.object(setup.subprocess, "run") as run:
+            with self.assertRaisesRegex(RuntimeError, "no non-loopback IPv4 resolver"):
+                setup.wait_for_dns("example.hvn.nz", "8.8.8.8")
+        run.assert_not_called()
 
     def test_dns_timeout_stops_bootstrap(self):
-        with patch.object(setup.time, "monotonic", side_effect=[0, 0, 1801]), \
+        with self.resolv_conf("nameserver 108.61.10.10\n"), \
+                patch.object(setup.time, "monotonic", side_effect=[0, 0, 1801]), \
                 patch.object(setup.time, "sleep"), \
-                patch.object(setup.socket, "getaddrinfo", side_effect=socket.gaierror):
+                patch.object(setup.subprocess, "run", return_value=SimpleNamespace(returncode=9, stdout="")):
             with self.assertRaisesRegex(RuntimeError, "did not resolve the delegated Haven zone"):
                 setup.wait_for_dns("example.hvn.nz", "8.8.8.8")
 

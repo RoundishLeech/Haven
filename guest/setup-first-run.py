@@ -10,7 +10,6 @@ import os
 import pwd
 import re
 import secrets
-import socket
 import subprocess
 import sys
 import threading
@@ -29,6 +28,7 @@ SCRIPTS = Path("/usr/local/lib/haven")
 SYSTEMD = Path("/etc/systemd/system")
 HAVEN_APP_LINK = Path("/usr/local/sbin/haven-app")
 INSTANCE = Path("/etc/haven/instance.json")
+RESOLV_CONF = Path("/etc/resolv.conf")
 NETWORK = "haven-pilot"
 # Shared private bridge for optional apps; NGINX holds a fixed address so apps can reach it by IP.
 APPS_NETWORK = "haven-apps"
@@ -203,17 +203,38 @@ ExecStartPre=+/usr/bin/python3 /usr/local/lib/haven/setup-runtime.py --verify-mo
     raise RuntimeError("local authoritative DNS did not answer for the Haven zone")
 
 
+def recursive_resolvers(address):
+    """Return configured IPv4 resolvers, excluding loopback and this VM, where Knot would answer itself."""
+    resolvers = []
+    for line in RESOLV_CONF.read_text(encoding="utf-8").splitlines():
+        fields = line.split()
+        if len(fields) < 2 or fields[0] != "nameserver":
+            continue
+        try:
+            server = ipaddress.ip_address(fields[1])
+        except ValueError:
+            continue
+        if (server.version == 4 and not server.is_loopback and not server.is_unspecified
+                and str(server) != address and str(server) not in resolvers):
+            resolvers.append(str(server))
+    if not resolvers:
+        raise RuntimeError("no non-loopback IPv4 resolver in /etc/resolv.conf to check public DNS delegation")
+    return resolvers
+
+
+def resolve_ipv4(server, name):
+    answer = subprocess.run(["kdig", "+short", "+time=3", "+retry=1", f"@{server}", name, "A"],
+                            capture_output=True, text=True)
+    return set(answer.stdout.split()) if answer.returncode == 0 else None
+
+
 def wait_for_dns(hostname, address, timeout=1800):
+    # Query DNS directly: /etc/hosts may map the VM's own FQDN to a loopback address.
+    resolvers = recursive_resolvers(address)
     deadline = time.monotonic() + timeout
     names = (hostname, "auth." + hostname)
     while time.monotonic() < deadline:
-        try:
-            results = [{entry[4][0] for entry in socket.getaddrinfo(name, 443, socket.AF_INET,
-                                                                     socket.SOCK_STREAM)}
-                       for name in names]
-        except socket.gaierror:
-            results = []
-        if results and all(result == {address} for result in results):
+        if any(all(resolve_ipv4(server, name) == {address} for name in names) for server in resolvers):
             return
         time.sleep(15)
     raise RuntimeError("public DNS did not resolve the delegated Haven zone to this VM within 30 minutes")
