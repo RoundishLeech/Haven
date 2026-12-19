@@ -66,6 +66,7 @@ class HavenAppTests(unittest.TestCase):
         self.assertFalse(payload["requestTlsCertificate"])
         self.assertFalse(payload["generateDkimKeys"])
         self.assertFalse(payload["publishMx"])
+        self.assertEqual(payload["tracer"], {"@type": "Stdout"})
 
     def test_mail_authentik_uses_public_oidc_and_protects_both_hosts(self):
         data = haven_app.recipe("mail")
@@ -74,6 +75,7 @@ class HavenAppTests(unittest.TestCase):
             {"pk": 10}, {}, {"pk": 11}, {}, None,
             *({"results": [{"managed": f"goauthentik.io/providers/oauth2/scope-{scope}", "pk": scope}]}
               for scope in ("openid", "email", "profile")),
+            {"results": [{"name": "authentik Self-signed Certificate", "pk": "key-id"}]},
             {"pk": 20}, {},
         ]
         record = {"app": "mail"}
@@ -89,6 +91,8 @@ class HavenAppTests(unittest.TestCase):
         oidc = next(call.args[2] for call in authentik.call_args_list
                     if call.args[:2] == ("POST", "/api/v3/providers/oauth2/"))
         self.assertEqual(oidc["client_type"], "public")
+        self.assertEqual(oidc["grant_types"], ["authorization_code"])
+        self.assertEqual(oidc["signing_key"], "key-id")
         self.assertNotIn("client_secret", oidc)
         self.assertEqual([item["url"] for item in oidc["redirect_uris"]], [
             "https://webmail.test.hvn.nz/en/auth/callback",
@@ -96,6 +100,29 @@ class HavenAppTests(unittest.TestCase):
             "https://mail.test.hvn.nz/account/oauth/callback",
         ])
         self.assertEqual(record["additional_proxy_providers"], {"mail": 11})
+
+    def test_immich_confidential_oidc_keeps_default_signing(self):
+        data = haven_app.recipe("immich")
+        (self.root / "sacred/config/immich").mkdir(parents=True)
+        responses = [
+            {"pk": 10}, {}, None,
+            *({"results": [{"managed": f"goauthentik.io/providers/oauth2/scope-{scope}", "pk": scope}]}
+              for scope in ("openid", "email", "profile")),
+            {"pk": 20}, {},
+        ]
+        record = {"app": "immich"}
+        with patch.object(haven_app, "authentik_flows", return_value=[1, 2]), \
+                patch.object(haven_app, "embedded_outpost", return_value={"pk": 5, "providers": []}), \
+                patch.object(haven_app, "authentik", side_effect=responses) as authentik:
+            haven_app.provision_authentik(
+                "immich", data, "test.hvn.nz", record,
+                {"oidc_client_id": "immich-client", "oidc_client_secret": "immich-secret"})
+        oidc = next(call.args[2] for call in authentik.call_args_list
+                    if call.args[:2] == ("POST", "/api/v3/providers/oauth2/"))
+        self.assertEqual(oidc["client_type"], "confidential")
+        self.assertEqual(oidc["grant_types"], ["authorization_code"])
+        self.assertNotIn("signing_key", oidc)
+        self.assertEqual(oidc["client_secret"], "immich-secret")
 
     def test_mailbox_username_maps_only_to_this_haven_domain(self):
         self.assertEqual(haven_app.mailbox_username({"authentik_username": "Test-Owner"}, "test.hvn.nz"),

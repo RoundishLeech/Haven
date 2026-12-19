@@ -586,6 +586,7 @@ def provision_authentik(app, data, host, record, private):
         provider_data = {
             "name": f"Haven {data['title']} OIDC", "client_type": client_type,
             "client_id": private["oidc_client_id"],
+            "grant_types": ["authorization_code"],
             "authorization_flow": authorization, "invalidation_flow": invalidation,
             "redirect_uris": [
                 {"matching_mode": "strict",
@@ -597,6 +598,13 @@ def provision_authentik(app, data, host, record, private):
             ],
             "property_mappings": mappings,
         }
+        if client_type == "public":
+            # Public clients need asymmetric tokens that resource servers can verify with JWKS.
+            signing_name = "authentik Self-signed Certificate"
+            result = authentik("GET", "/api/v3/crypto/certificatekeypairs/?has_key=true&name=" +
+                               urllib.request.quote(signing_name, safe=""))
+            provider_data["signing_key"] = unique(
+                result["results"], lambda item: item["name"] == signing_name, "OIDC signing key")["pk"]
         if client_type == "confidential":
             provider_data["client_secret"] = private["oidc_client_secret"]
         provider = authentik("POST", "/api/v3/providers/oauth2/", provider_data)
@@ -735,6 +743,7 @@ def mail_bootstrap_payload(host, client_id):
         "requestTlsCertificate": False,
         "generateDkimKeys": False,
         "publishMx": False,
+        "tracer": {"@type": "Stdout"},
         "dataStore": {"@type": "RocksDb", "path": "/var/lib/stalwart/"},
         "dnsServer": {"@type": "Manual"},
         "directory": {
