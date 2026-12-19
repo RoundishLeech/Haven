@@ -66,6 +66,9 @@ class FirstRunSetupTests(unittest.TestCase):
         with patch.object(setup, "run") as run:
             setup.install_packages()
         calls = run.call_args_list
+        self.assertEqual(calls[1].args[:6],
+                         ("apt-get", "-o", "DPkg::Lock::Timeout=600", "install", "-y",
+                          "--no-install-recommends"))
         self.assertIn("systemd-timesyncd", calls[1].args)
         self.assertIn("knot", calls[1].args)
         self.assertIn("python3-certbot-dns-rfc2136", calls[1].args)

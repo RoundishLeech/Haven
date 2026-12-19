@@ -387,7 +387,7 @@ def install_packages():
     env = os.environ.copy()
     env["DEBIAN_FRONTEND"] = "noninteractive"
     run("apt-get", "-o", "APT::Update::Error-Mode=any", "update", env=env)
-    run("apt-get", "install", "-y", "--no-install-recommends",
+    run("apt-get", "-o", "DPkg::Lock::Timeout=600", "install", "-y", "--no-install-recommends",
         "acl", "certbot", "curl", "docker-compose", "knot", "knot-dnsutils",
         "python3-certbot-dns-rfc2136",
         "systemd-timesyncd", "ufw", env=env)
