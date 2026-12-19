@@ -1077,7 +1077,11 @@ def install_all():
 
 
 def bootstrap_module():
-    spec = importlib.util.spec_from_file_location("haven_bootstrap", Path(__file__).with_name("bootstrap.py"))
+    candidates = (Path(__file__).with_name("bootstrap.py"), SCRIPTS / "haven-bootstrap.py")
+    bootstrap = next((path for path in candidates if path.is_file()), None)
+    if bootstrap is None:
+        raise AppError("Haven bootstrap helper is missing")
+    spec = importlib.util.spec_from_file_location("haven_bootstrap", bootstrap)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -1132,18 +1136,22 @@ def wipe(app):
 
 
 def replace_code(source):
-    """Replace haven-app.py and the app recipes; foundation scripts are not changed."""
+    """Replace haven-app.py, bootstrap.py and app recipes; foundation scripts are not changed."""
     staged_apps, old_apps = SCRIPTS / ".apps.new", SCRIPTS / ".apps.old"
     staged_script = SCRIPTS / ".haven-app.py.new"
+    staged_bootstrap = SCRIPTS / ".bootstrap.py.new"
     for path in (staged_apps, old_apps):
         if path.exists():
             shutil.rmtree(path)
     shutil.copytree(source / "apps", staged_apps)
     shutil.copyfile(source / "haven-app.py", staged_script)
+    shutil.copyfile(source / "bootstrap.py", staged_bootstrap)
     staged_script.chmod(0o755)
+    staged_bootstrap.chmod(0o644)
     RECIPES.rename(old_apps)
     staged_apps.rename(RECIPES)
     os.replace(staged_script, SCRIPTS / "haven-app.py")
+    os.replace(staged_bootstrap, SCRIPTS / "bootstrap.py")
     shutil.rmtree(old_apps)
 
 
@@ -1162,6 +1170,7 @@ def dev_reset():
         except (RuntimeError, ValueError, OSError, tarfile.TarError) as error:
             raise AppError(f"release {tag} could not be downloaded or unpacked: {error}") from None
         if (not (source / "apps").is_dir()
+                or not (source / "bootstrap.py").is_file()
                 or '"install-all"' not in (source / "haven-app.py").read_text(encoding="utf-8")):
             raise AppError(f"release {tag} does not support dev-reset; nothing was changed")
         failed = []

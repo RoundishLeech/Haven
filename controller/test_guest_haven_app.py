@@ -39,6 +39,33 @@ class HavenAppTests(unittest.TestCase):
         for app in haven_app.APPS:
             self.assertTrue(haven_app.recipe(app)["upstream"]["container"].startswith(f"haven-app-{app}"))
 
+    def test_bootstrap_module_uses_first_run_helper_when_adjacent_file_is_missing(self):
+        scripts = self.root / "sbin"
+        scripts.mkdir()
+        shutil.copyfile(guest / "bootstrap.py", scripts / "haven-bootstrap.py")
+        with patch.object(haven_app, "SCRIPTS", scripts), \
+                patch.object(haven_app, "__file__", str(scripts / "haven-app.py")):
+            module = haven_app.bootstrap_module()
+        self.assertTrue(callable(module.download))
+
+    def test_replace_code_installs_bootstrap_module_with_app(self):
+        source = self.root / "release"
+        (source / "apps").mkdir(parents=True)
+        (source / "apps/example").mkdir()
+        (source / "haven-app.py").write_text("app", encoding="utf-8")
+        (source / "bootstrap.py").write_text("bootstrap", encoding="utf-8")
+        scripts = self.root / "sbin"
+        scripts.mkdir()
+        recipes = self.root / "recipes"
+        recipes.mkdir()
+        (recipes / "old").write_text("old", encoding="utf-8")
+        with patch.object(haven_app, "SCRIPTS", scripts), patch.object(haven_app, "RECIPES", recipes):
+            haven_app.replace_code(source)
+        self.assertEqual((scripts / "bootstrap.py").read_text(encoding="utf-8"), "bootstrap")
+        self.assertEqual((scripts / "haven-app.py").read_text(encoding="utf-8"), "app")
+        self.assertTrue((recipes / "example").is_dir())
+        self.assertFalse((recipes / "old").exists())
+
     def test_mail_recipe_uses_private_services_and_scoped_jmap_route(self):
         data = haven_app.recipe("mail")
         compose = (guest / "apps/mail/compose.yml").read_text()
@@ -332,7 +359,8 @@ class HavenAppTests(unittest.TestCase):
         self.assertEqual((self.root / "sacred/files/photos/keep.jpg").read_text(), "photo")
         self.assertEqual((scripts / "haven-app.py").read_bytes(), (guest / "haven-app.py").read_bytes())
         self.assertEqual(sorted(path.name for path in (scripts / "apps").iterdir()), sorted(haven_app.APPS))
-        self.assertEqual(sorted(path.name for path in scripts.iterdir()), ["apps", "haven-app.py"])
+        self.assertEqual(sorted(path.name for path in scripts.iterdir()),
+                         ["apps", "bootstrap.py", "haven-app.py"])
 
     def test_dev_reset_stops_before_deleting_when_teardown_fails(self):
         scripts = self.reset_layout()
