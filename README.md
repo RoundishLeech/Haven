@@ -23,13 +23,13 @@ The pilot will use separate bootstrap and user disks **without encryption**. It 
 
 Haven is intended to provide a range of personal services, including:
 
-- Email hosting, with an application such as Roundcube for webmail access.
+- Email hosting. The optional Mail pilot uses Stalwart as the mail server and Bulwark as the webmail client, with Authentik sign-in and one owner mailbox on the Haven's delegated subdomain. It is for disposable, local test messages only: SMTP listeners are not exposed, remote recipients are not delivered, and mail DNS is unchanged.
 - Directory browsing, with an application such as Filestash.
 - AI agent harnesses.
 - Document authoring and storage.
 - Generation and storage of the user's security keys and encryption certificates.
 
-These are goals, not implemented services.
+Except for the private Mail pilot, these are goals, not implemented services. Public email hosting is not implemented.
 
 ## Architecture overview
 

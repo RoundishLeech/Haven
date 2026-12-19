@@ -1,0 +1,40 @@
+{
+  "title": "Mail",
+  "description": "Private mail pilot",
+  "icon": "mdi-email",
+  "web_host": "webmail",
+  "protected_hosts": ["mail"],
+  "upstream": {
+    "container": "haven-app-mail-bulwark",
+    "port": 3000,
+    "health": "/api/health"
+  },
+  "jmap_upstream": {
+    "container": "haven-app-mail-stalwart",
+    "port": 8080
+  },
+  "auth": "forward",
+  "oidc": {
+    "client_type": "public",
+    "redirect_uris": [
+      {
+        "host": "webmail",
+        "path": "/en/auth/callback"
+      },
+      {
+        "host": "mail",
+        "path": "/admin/oauth/callback"
+      },
+      {
+        "host": "mail",
+        "path": "/account/oauth/callback"
+      }
+    ]
+  },
+  "client_max_body_size": "50m",
+  "state_dirs": [
+    "stalwart-config",
+    "stalwart-data",
+    "bulwark"
+  ]
+}

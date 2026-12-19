@@ -298,7 +298,7 @@ def claim(code, fields, username, password, confirmation, path=DB, data=DATA, *,
         db.execute("UPDATE claim SET status = 'processing'")
     stage = "owner data"
     try:
-        create_owner_data(data, fields)
+        create_owner_data(data, fields, username)
         stage = "Authentik account"
         provision_owner(fields, username, password)
         if openrouter_key:
@@ -326,12 +326,12 @@ def write_completed(directory):
         file.write("<!doctype html><title>Haven</title><h1>FirstRun complete</h1>\n")
 
 
-def create_owner_data(data, fields):
+def create_owner_data(data, fields, username):
     os.umask(0o077)
     destination = data / "first-run"
     destination.mkdir(mode=0o700)
     with (destination / "owner.json").open("x", encoding="utf-8") as file:
-        json.dump(fields, file, ensure_ascii=True)
+        json.dump({**fields, "authentik_username": username}, file, ensure_ascii=True)
         file.write("\n")
     subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "",
                     "-f", str(destination / "ssh-key")],

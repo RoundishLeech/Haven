@@ -88,7 +88,8 @@ class FirstRunTests(unittest.TestCase):
         self.assertEqual(self.claim("00123"), "completed")
         self.provision.assert_called_once_with(FIELDS, USERNAME, PASSWORD)
         owner = self.directory / "first-run"
-        self.assertEqual(json.loads((owner / "owner.json").read_text()), FIELDS)
+        self.assertEqual(json.loads((owner / "owner.json").read_text()),
+                         {**FIELDS, "authentik_username": USERNAME})
         for filename in ("owner.json", "ssh-key", "personal-ca.key"):
             self.assertEqual((owner / filename).stat().st_mode & 0o077, 0)
         self.assertEqual(owner.stat().st_mode & 0o077, 0)
@@ -99,6 +100,20 @@ class FirstRunTests(unittest.TestCase):
         self.assertIn("FirstRun complete", (self.directory / "complete.html").read_text())
         self.assertFalse((self.directory / "secrets/openwebui/openrouter-api-key").exists())
         self.assertEqual(self.claim("00123"), "unavailable")
+
+    def test_owner_profile_records_authentik_username(self):
+        def fake_key_generation(args, **kwargs):
+            if args[0] == "ssh-keygen":
+                Path(args[-1]).touch()
+                Path(args[-1] + ".pub").touch()
+            else:
+                Path(args[args.index("-keyout") + 1]).touch()
+                Path(args[args.index("-out") + 1]).touch()
+
+        with patch.object(first_run.subprocess, "run", side_effect=fake_key_generation):
+            first_run.create_owner_data(self.directory, FIELDS, USERNAME)
+        owner = json.loads((self.directory / "first-run/owner.json").read_text())
+        self.assertEqual(owner["authentik_username"], USERNAME)
 
     def test_openrouter_key_requires_valid_claim_and_stays_out_of_owner_data(self):
         key = self.directory / "secrets/openwebui/openrouter-api-key"

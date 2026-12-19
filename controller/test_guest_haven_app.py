@@ -37,7 +37,135 @@ class HavenAppTests(unittest.TestCase):
 
     def test_recipes_are_valid(self):
         for app in haven_app.APPS:
-            self.assertEqual(haven_app.recipe(app)["upstream"]["container"], f"haven-app-{app}")
+            self.assertTrue(haven_app.recipe(app)["upstream"]["container"].startswith(f"haven-app-{app}"))
+
+    def test_mail_recipe_uses_private_services_and_scoped_jmap_route(self):
+        data = haven_app.recipe("mail")
+        compose = (guest / "apps/mail/compose.yml").read_text()
+        route = haven_app.nginx_route("mail", data, "test.hvn.nz")
+        jmap = route.split("# Stalwart JMAP endpoint;", 1)[1]
+        jmap_access = jmap.split("location / {", 1)[0]
+        self.assertEqual(data["web_host"], "webmail")
+        self.assertIn("server_name webmail.test.hvn.nz;", route)
+        self.assertIn("server_name mail.test.hvn.nz;", route)
+        self.assertIn("auth_request /outpost.goauthentik.io/auth/nginx;", route)
+        self.assertNotIn("auth_request", jmap_access)
+        self.assertIn('Access-Control-Allow-Origin "https://webmail.test.hvn.nz"', jmap_access)
+        self.assertNotIn("Access-Control-Allow-Origin *", jmap_access)
+        self.assertNotIn("\n    ports:", compose)
+        self.assertIn("name: haven-apps", compose)
+        self.assertIn("STALWART_ADMIN_ACCESS: \"auto\"", compose)
+        self.assertIn("ADMIN_PASSWORD_LOGIN: \"false\"", compose)
+
+    def test_mail_bootstrap_keeps_oidc_audience_strict_and_disables_remote_mail(self):
+        payload = haven_app.mail_bootstrap_payload("test.hvn.nz", "mail-client")
+        directory = payload["directory"]
+        self.assertEqual(directory["acceptedAudiences"], {"mail-client": True})
+        self.assertEqual(directory["unscopedTokens"], "full")
+        self.assertFalse(directory["skipAudienceValidation"])
+        self.assertFalse(payload["requestTlsCertificate"])
+        self.assertFalse(payload["generateDkimKeys"])
+        self.assertFalse(payload["publishMx"])
+
+    def test_mail_authentik_uses_public_oidc_and_protects_both_hosts(self):
+        data = haven_app.recipe("mail")
+        (self.root / "sacred/config/mail").mkdir(parents=True)
+        responses = [
+            {"pk": 10}, {}, {"pk": 11}, {}, None,
+            *({"results": [{"managed": f"goauthentik.io/providers/oauth2/scope-{scope}", "pk": scope}]}
+              for scope in ("openid", "email", "profile")),
+            {"pk": 20}, {},
+        ]
+        record = {"app": "mail"}
+        with patch.object(haven_app, "authentik_flows", return_value=[1, 2]), \
+                patch.object(haven_app, "embedded_outpost", return_value={"pk": 5, "providers": []}), \
+                patch.object(haven_app, "authentik", side_effect=responses) as authentik:
+            haven_app.provision_authentik(
+                "mail", data, "test.hvn.nz", record, {"oidc_client_id": "mail-client"})
+        provider_requests = [call.args[2] for call in authentik.call_args_list
+                             if call.args[:2] == ("POST", "/api/v3/providers/proxy/")]
+        self.assertEqual([item["external_host"] for item in provider_requests],
+                         ["https://webmail.test.hvn.nz", "https://mail.test.hvn.nz"])
+        oidc = next(call.args[2] for call in authentik.call_args_list
+                    if call.args[:2] == ("POST", "/api/v3/providers/oauth2/"))
+        self.assertEqual(oidc["client_type"], "public")
+        self.assertNotIn("client_secret", oidc)
+        self.assertEqual([item["url"] for item in oidc["redirect_uris"]], [
+            "https://webmail.test.hvn.nz/en/auth/callback",
+            "https://mail.test.hvn.nz/admin/oauth/callback",
+            "https://mail.test.hvn.nz/account/oauth/callback",
+        ])
+        self.assertEqual(record["additional_proxy_providers"], {"mail": 11})
+
+    def test_mailbox_username_maps_only_to_this_haven_domain(self):
+        self.assertEqual(haven_app.mailbox_username({"authentik_username": "Test-Owner"}, "test.hvn.nz"),
+                         "test-owner")
+        self.assertEqual(haven_app.mailbox_username(
+            {"authentik_username": "Test-Owner@test.hvn.nz"}, "test.hvn.nz"), "test-owner")
+        with self.assertRaisesRegex(haven_app.AppError, "using this Haven's domain"):
+            haven_app.mailbox_username({"authentik_username": "test@example.com"}, "test.hvn.nz")
+
+    def test_mail_setup_creates_owner_admin_and_removes_external_smtp_listeners(self):
+        state = self.root / "sacred/state/mail"
+        (state / "stalwart-config").mkdir(parents=True)
+        (state / "stalwart-config/config.json").write_text("{}")
+        (self.root / "sacred/secrets/mail").mkdir(parents=True)
+        (self.root / "sacred/secrets/mail/stalwart.env").write_text(
+            "STALWART_RECOVERY_ADMIN=admin:temporary-test-password\n")
+        owner = {"authentik_username": "test-owner", "first_name": "Test", "surname": "User"}
+        current = {
+            "domains": {"list": [{"id": "domain-id", "name": "test.hvn.nz"}]},
+            "listeners": {"list": [
+                {"id": "smtp", "bind": ["0.0.0.0:25"]},
+                {"id": "http", "bind": ["0.0.0.0:8080"]},
+            ]},
+            "applications": {"list": [
+                {"id": "admin-ui", "urlPrefix": ["/admin"]},
+                {"id": "account-ui", "urlPrefix": ["/account"]},
+            ]},
+            "accounts": {"list": []},
+        }
+        with patch.object(haven_app, "OWNER", self.root / "owner.json"), \
+                patch.object(haven_app, "compose") as compose, \
+                patch.object(haven_app, "wait_stalwart"), \
+                patch.object(haven_app, "stalwart_jmap",
+                             side_effect=[current, {"outbound": {}, "listeners": {},
+                                                    "account": {}, "applications": {}}]) as jmap:
+            (self.root / "owner.json").write_text(json.dumps(owner))
+            haven_app.configure_mail_server("test.hvn.nz", {"oidc_client_id": "mail-client"})
+        calls = jmap.call_args_list[-1].args[1]
+        payloads = {method: payload for method, payload, _ in calls}
+        self.assertEqual(payloads["x:MtaOutboundStrategy/set"]["update"]["singleton"]["route"],
+                         {"else": "'local'"})
+        self.assertEqual(payloads["x:NetworkListener/set"]["destroy"], ["smtp"])
+        account = payloads["x:Account/set"]["create"]["owner"]
+        self.assertEqual(account["name"], "test-owner")
+        self.assertEqual(account["roles"], {"@type": "Admin"})
+        self.assertEqual(payloads["x:Application/set"]["update"]["admin-ui"]["oauthClientId"],
+                         "mail-client")
+        self.assertEqual((self.root / "sacred/secrets/mail/stalwart.env").read_text(), "")
+        self.assertTrue((state / "configured").exists())
+        # An interrupted bootstrap leaves config.json behind with Stalwart still in bootstrap mode.
+        self.assertIn(("mail", "restart", "stalwart"), [c.args for c in compose.call_args_list])
+        self.assertIn("--force-recreate", compose.call_args_list[-1].args)
+
+    def test_failed_mail_setup_keeps_recovery_credential(self):
+        state = self.root / "sacred/state/mail"
+        (state / "stalwart-config").mkdir(parents=True)
+        (state / "stalwart-config/config.json").write_text("{}")
+        secrets = self.root / "sacred/secrets/mail"
+        secrets.mkdir(parents=True)
+        recovery = secrets / "stalwart.env"
+        recovery.write_text("STALWART_RECOVERY_ADMIN=admin:temporary-test-password\n")
+        owner = {"authentik_username": "test-owner"}
+        with patch.object(haven_app, "OWNER", self.root / "owner.json"), \
+                patch.object(haven_app, "compose"), patch.object(haven_app, "wait_stalwart"), \
+                patch.object(haven_app, "stalwart_jmap", side_effect=haven_app.AppError("API failed")):
+            (self.root / "owner.json").write_text(json.dumps(owner))
+            with self.assertRaisesRegex(haven_app.AppError, "API failed"):
+                haven_app.configure_mail_server("test.hvn.nz", {"oidc_client_id": "mail-client"})
+        self.assertFalse((state / "configured").exists())
+        self.assertIn("temporary-test-password", recovery.read_text())
 
     def test_trusted_identity_headers_only_for_header_apps(self):
         route = haven_app.nginx_route("openwebui", haven_app.recipe("openwebui"), "test.hvn.nz")
@@ -111,6 +239,22 @@ class HavenAppTests(unittest.TestCase):
             haven_app.teardown("filestash")
         self.assertFalse((self.root / "sacred/config/filestash").exists())
         self.assertTrue((self.root / "sacred/state/filestash").exists())
+
+    def test_mail_removal_deletes_each_authentik_host_application_and_provider(self):
+        (self.root / "sacred/config/mail").mkdir()
+        record = {
+            "app": "mail",
+            "additional_applications": {"mail": "haven-mail-mail"},
+            "additional_proxy_providers": {"mail": 11},
+        }
+        with patch.object(haven_app, "authentik") as authentik:
+            haven_app.deprovision_authentik("mail", record)
+        self.assertEqual(authentik.call_args_list[0].args[:2],
+                         ("DELETE", "/api/v3/core/applications/haven-mail-mail/"))
+        self.assertEqual(authentik.call_args_list[1].args[:2],
+                         ("DELETE", "/api/v3/providers/proxy/11/"))
+        self.assertEqual(record["additional_applications"], {})
+        self.assertEqual(record["additional_proxy_providers"], {})
 
     def test_recreate_all_continues_after_failure(self):
         self.install_record("filestash")
