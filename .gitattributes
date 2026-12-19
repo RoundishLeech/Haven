@@ -1,0 +1,2 @@
+# Guest files run on Linux; Windows line endings break shebangs such as haven-app's.
+guest/** text eol=lf

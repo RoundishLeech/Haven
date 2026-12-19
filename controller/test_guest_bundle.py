@@ -205,6 +205,18 @@ class ReleaseTests(unittest.TestCase):
             unpacked = bootstrap.unpack(first, root / "unpacked")
             self.assertEqual((unpacked / "first-run.py").read_bytes(), (guest / "first-run.py").read_bytes())
 
+    def test_packaging_rejects_crlf_line_endings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "--quiet", str(root)], check=True)
+            (root / "guest").mkdir()
+            (root / "guest" / "haven-app.py").write_bytes(b"#!/usr/bin/env python3\r\nprint('x')\r\n")
+            subprocess.run(["git", "-C", str(root), "-c", "core.autocrlf=false", "add", "guest"], check=True)
+            with patch.object(release, "ROOT", root), \
+                    self.assertRaisesRegex(RuntimeError, "CRLF.*guest/haven-app.py"):
+                release.build(root / "dist")
+            self.assertFalse((root / "dist" / "haven-guest.tar.gz.sha256").exists())
+
 
 class PublishReleaseTests(unittest.TestCase):
     def test_next_tag_increments_highest_pilot_numerically(self):

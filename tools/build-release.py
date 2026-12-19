@@ -31,6 +31,8 @@ def build(output):
             if source.is_symlink() or not source.is_file():
                 raise RuntimeError(f"guest source is not a regular file: {name}")
             data = source.read_bytes()
+            if b"\r\n" in data:
+                raise RuntimeError(f"guest source has Windows (CRLF) line endings: {name}")
             entry = tarfile.TarInfo(name)
             entry.size = len(data)
             entry.mode = 0o755 if source.suffix in (".py", ".sh") else 0o644
