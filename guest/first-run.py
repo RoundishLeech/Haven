@@ -189,6 +189,9 @@ def provision_app_admin(token, token_path=APP_ADMIN_TOKEN):
                               "authentik_providers_oauth2.change_oauth2provider",
                               "authentik_providers_oauth2.delete_oauth2provider",
                               "authentik_providers_oauth2.view_scopemapping",
+                              # Lists keypair metadata to pick a public client's signing key;
+                              # certificate and key contents need separate permissions.
+                              "authentik_crypto.view_certificatekeypair",
                           ],
                       })
     authentik_request("POST", f"/api/v3/rbac/roles/{role_id}/add_user/", token, {"pk": user_id})

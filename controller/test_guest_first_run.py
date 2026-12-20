@@ -218,6 +218,9 @@ class FirstRunTests(unittest.TestCase):
         self.assertIn("authentik_core.add_application", global_permissions)
         self.assertIn("authentik_providers_proxy.add_proxyprovider", global_permissions)
         self.assertIn("authentik_outposts.change_outpost", global_permissions)
+        self.assertIn("authentik_crypto.view_certificatekeypair", global_permissions)
+        self.assertFalse(any(permission.startswith("authentik_crypto.view_certificatekeypair_")
+                             for permission in global_permissions))
         self.assertFalse(any("model" in call.args[3] for call in request.call_args_list
                              if len(call.args) > 3 and isinstance(call.args[3], dict)))
         self.assertEqual(request.call_args_list[-1].args[1],

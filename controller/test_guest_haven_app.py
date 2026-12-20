@@ -310,6 +310,32 @@ class HavenAppTests(unittest.TestCase):
         self.assertEqual(record["additional_applications"], {})
         self.assertEqual(record["additional_proxy_providers"], {})
 
+    def test_failed_mail_install_removes_recorded_authentik_objects(self):
+        (self.root / "sacred/config/mail").mkdir()
+        scopes = ({"results": [{"managed": f"goauthentik.io/providers/oauth2/scope-{scope}", "pk": scope}]}
+                  for scope in ("openid", "email", "profile"))
+        responses = [{"pk": 10}, {}, {"pk": 11}, {}, None, *scopes,
+                     haven_app.AppError("Authentik API returned HTTP 403"),
+                     None, None, None, None]
+        with patch.object(haven_app, "hostname", return_value="test.hvn.nz"), \
+                patch.object(haven_app, "prepare", return_value={"oidc_client_id": "mail-client"}), \
+                patch.object(haven_app, "compose"), patch.object(haven_app, "require_network"), \
+                patch.object(haven_app, "authentik_flows", return_value=[1, 2]), \
+                patch.object(haven_app, "embedded_outpost", return_value={"pk": 5, "providers": []}), \
+                patch.object(haven_app, "remove_route") as remove_route, \
+                patch.object(haven_app, "configure_mail_server") as configure, \
+                patch.object(haven_app, "authentik", side_effect=responses) as authentik:
+            with self.assertRaisesRegex(haven_app.AppError, "403"):
+                haven_app.install("mail")
+        configure.assert_not_called()
+        remove_route.assert_called_once_with("mail")
+        deletes = [call.args[1] for call in authentik.call_args_list if call.args[0] == "DELETE"]
+        self.assertEqual(deletes, [
+            "/api/v3/core/applications/haven-mail-mail/", "/api/v3/providers/proxy/11/",
+            "/api/v3/core/applications/haven-mail/", "/api/v3/providers/proxy/10/",
+        ])
+        self.assertFalse((self.root / "sacred/config/mail").exists())
+
     def test_recreate_all_continues_after_failure(self):
         self.install_record("filestash")
         self.install_record("openwebui")
