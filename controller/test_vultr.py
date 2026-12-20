@@ -158,11 +158,13 @@ class RequestTests(unittest.TestCase):
 
     def test_server_id_must_be_uuid_before_credentials(self):
         path = str(Path(__file__).parent / "example-vultr-request.json")
-        for value in ("42", INSTANCE.upper()):
-            with self.subTest(value=value), patch.object(haven, "read_token") as token, \
+        for value in ("42", "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"):
+            with self.subTest(value=value), patch.object(haven, "read_env") as env, \
+                    patch.object(haven, "read_token") as token, \
                     redirect_stderr(io.StringIO()):
                 self.assertEqual(haven.main(["delete", path, "--env-file", ".env", "--authorize-delete",
                                              "--server-id", value]), 1)
+                env.assert_not_called()
                 token.assert_not_called()
 
     def test_status_reads_vultr_key(self):
