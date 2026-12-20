@@ -6,5 +6,5 @@
   "auth": "forward",
   "build": true,
   "client_max_body_size": "1g",
-  "state_dirs": ["workspace"]
+  "state_dirs": []
 }

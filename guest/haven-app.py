@@ -335,6 +335,8 @@ dashboard:
         write_file(location["state"] / "config.yaml", config_text, 0o600,
                    user.pw_uid, user.pw_gid)
     elif app == "vscode":
+        # Projects live in files/code/ so other apps can see them; the workspace opens there.
+        (location["files"] / "code").mkdir(mode=0o750, exist_ok=True)
         # Read/write access to the owner's files, including those created by other apps.
         run("setfacl", "-R", "-m", f"u:{user.pw_uid}:rwX,d:u:{user.pw_uid}:rwX", str(location["files"]))
     config = location["config"]
