@@ -100,7 +100,7 @@ class HavenAppTests(unittest.TestCase):
                 patch.object(haven_app, "run") as run, patch.object(haven_app.os, "chown"):
             haven_app.prepare("vscode", haven_app.recipe("vscode"), "test.hvn.nz")
         run.assert_any_call("setfacl", "-R", "-m", "u:61206:rwX,d:u:61206:rwX", str(root / "files"))
-        self.assertTrue((root / "state/vscode/workspace").is_dir())
+        self.assertTrue((root / "files/code").is_dir())
 
     def test_openwebui_uses_hermes_api_and_not_openrouter(self):
         compose = (guest / "apps/openwebui/compose.yml").read_text()

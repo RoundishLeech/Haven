@@ -11,11 +11,11 @@ services:
     security_opt: ["no-new-privileges:true"]
     # NGINX's Authentik forward auth is the only sign-in, so code-server's own password is off.
     command: ["--bind-addr", "0.0.0.0:8080", "--auth", "none", "--disable-telemetry",
-              "--disable-update-check", "/home/coder/workspace"]
+              "--disable-update-check", "/files/code"]
     environment:
       HOME: /home/coder
     volumes:
-      # The whole home (workspace, settings, extensions) is on the sacred disk and kept by dev-reset.
+      # Settings and extensions are on the sacred disk and kept by dev-reset; projects are in /files/code.
       - {type: bind, source: "${STATE}", target: /home/coder, bind: {create_host_path: false}}
       - {type: bind, source: "${FILES}", target: /files, bind: {create_host_path: false}}
     networks: [edge]
