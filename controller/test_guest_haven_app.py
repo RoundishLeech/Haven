@@ -64,6 +64,44 @@ class HavenAppTests(unittest.TestCase):
             haven_app.wait_healthy("hermes", data, timeout=1)
         fetch.assert_called_once_with("http://haven-app-hermes:8642/health")
 
+    def test_vscode_is_hardened_and_uses_forward_auth_only(self):
+        compose = (guest / "apps/vscode/compose.yml").read_text()
+        dockerfile = (guest / "apps/vscode/Dockerfile").read_text()
+        self.assertRegex(dockerfile, r"FROM docker\.io/codercom/code-server:\S+@sha256:[0-9a-f]{64}\n")
+        self.assertIn("rm -f /etc/sudoers.d/nopasswd", dockerfile)
+        self.assertIn("image: haven-app-vscode:local", compose)
+        self.assertIn("pull_policy: never", compose)
+        self.assertIn('"--auth", "none"', compose)
+        self.assertIn("cap_drop: [ALL]", compose)
+        self.assertNotIn("docker.sock", compose)
+        self.assertNotIn("\n    ports:", compose)
+        self.assertEqual(haven_app.recipe("vscode")["auth"], "forward")
+
+    def test_vscode_builds_its_image_instead_of_pulling(self):
+        (self.root / "sacred/config/vscode").mkdir()
+        user = SimpleNamespace(pw_uid=61206, pw_gid=61207)
+        with patch.object(haven_app, "account", return_value=user), \
+                patch.object(haven_app, "run") as run, patch.object(haven_app, "compose") as compose, \
+                patch.multiple(haven_app, require_network=lambda: None, wait_healthy=lambda *a: None,
+                               provision_authentik=lambda *a: None, apply_route=lambda *a: None,
+                               check_auth=lambda *a: None, publish_homepage=lambda *a: None):
+            haven_app.deploy("vscode", haven_app.recipe("vscode"), "test.hvn.nz", {}, {}, recreate=True)
+        run.assert_called_once_with("docker", "build", "--no-cache", "--tag", "haven-app-vscode:local",
+                                    "--build-arg", "APP_UID=61206", "--build-arg", "APP_GID=61207",
+                                    str(guest / "apps/vscode"))
+        self.assertNotIn("pull", [call.args[1] for call in compose.call_args_list])
+
+    def test_vscode_gets_read_write_access_to_owner_files(self):
+        root = self.root / "sacred"
+        for path in ("state/vscode", "secrets/vscode", "files/photos"):
+            (root / path).mkdir(parents=True, exist_ok=True)
+        user = SimpleNamespace(pw_uid=61206, pw_gid=61207)
+        with patch.object(haven_app, "verify_disks"), patch.object(haven_app, "account", return_value=user), \
+                patch.object(haven_app, "run") as run, patch.object(haven_app.os, "chown"):
+            haven_app.prepare("vscode", haven_app.recipe("vscode"), "test.hvn.nz")
+        run.assert_any_call("setfacl", "-R", "-m", "u:61206:rwX,d:u:61206:rwX", str(root / "files"))
+        self.assertTrue((root / "state/vscode/workspace").is_dir())
+
     def test_openwebui_uses_hermes_api_and_not_openrouter(self):
         compose = (guest / "apps/openwebui/compose.yml").read_text()
         self.assertIn("http://haven-app-hermes:8642/v1", compose)
@@ -456,7 +494,9 @@ class HavenAppTests(unittest.TestCase):
             haven_app.dev_reset()
         teardown.assert_called_once_with("filestash")
         for app in haven_app.APPS:
-            self.assertEqual(list((self.root / "sacred/state" / app).iterdir()), [])
+            expected = ["data"] if app in haven_app.PRESERVED_STATE else []
+            self.assertEqual([path.name for path in (self.root / "sacred/state" / app).iterdir()], expected)
+        self.assertEqual(list((self.root / "sacred/secrets/vscode").iterdir()), [])
         self.assertEqual(list((self.root / "sacred/secrets/openwebui").iterdir()), [])
         self.assertEqual([path.name for path in (self.root / "sacred/secrets/hermes").iterdir()],
                          ["vultr-inference-api-key"])

@@ -23,6 +23,7 @@ haven-pilot.pub
 *.db
 /request.json
 /*-request.json
+/vultr-controller.json
 
 # Build output
 __pycache__/
