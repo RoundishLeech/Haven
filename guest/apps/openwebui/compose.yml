@@ -15,7 +15,8 @@ services:
       WEBUI_AUTH_TRUSTED_NAME_HEADER: X-Haven-Name
       ENABLE_SIGNUP: "false"
       ENABLE_OLLAMA_API: "false"
-      OPENAI_API_BASE_URL: https://openrouter.ai/api/v1
+      OPENAI_API_BASE_URL: http://haven-app-hermes:8642/v1
+      OPENAI_API_KEY: "${HERMES_API_KEY}"
       ANONYMIZED_TELEMETRY: "false"
       DO_NOT_TRACK: "true"
       SCARF_NO_ANALYTICS: "true"

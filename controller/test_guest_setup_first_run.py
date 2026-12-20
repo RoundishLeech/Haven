@@ -92,11 +92,30 @@ class FirstRunSetupTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "not active"):
                 setup.configure_firewall()
 
+    def test_prepare_app_storage_grants_hermes_read_only_file_acls(self):
+        uids = {"haven-filestash": 61201, "haven-immich": 61202,
+                "haven-openwebui": 61203, "haven-hermes": 61204}
+
+        def account(name):
+            return SimpleNamespace(pw_uid=uids[name], pw_gid=uids[name])
+
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(setup, "SACRED", Path(directory)), \
+                patch.object(setup.pwd, "getpwnam", side_effect=account), \
+                patch.object(setup, "run") as run, patch.object(setup.os, "chown"):
+            setup.prepare_app_storage()
+        acl_calls = [call.args for call in run.call_args_list if call.args[0] == "setfacl"]
+        self.assertIn("u:61204:rx", acl_calls[0][2])
+        self.assertIn("d:u:61204:rx", acl_calls[0][2])
+        self.assertIn("u:61204:rx", acl_calls[1][2])
+        self.assertIn("d:u:61204:rx", acl_calls[1][2])
+
     @unittest.skipUnless(os.geteuid() == 0 and shutil.which("setfacl") and shutil.which("setpriv"),
                          "filesystem permission test needs root, setfacl and setpriv")
-    def test_app_storage_limits_access_and_shares_new_photo_files(self):
+    def test_app_storage_limits_access_and_shares_read_only_user_files(self):
         run = setup.run
-        uids = {"haven-filestash": 61201, "haven-immich": 61202, "haven-openwebui": 61203}
+        uids = {"haven-filestash": 61201, "haven-immich": 61202,
+                "haven-openwebui": 61203, "haven-hermes": 61204}
 
         def account(name):
             return SimpleNamespace(pw_uid=uids[name], pw_gid=uids[name])
@@ -129,6 +148,10 @@ class FirstRunSetupTests(unittest.TestCase):
             self.assertNotEqual(as_app("immich", "ls", files).returncode, 0)
             self.assertNotEqual(as_app("immich", "cat", other).returncode, 0)
             self.assertNotEqual(as_app("openwebui", "cat", photo).returncode, 0)
+            self.assertEqual(as_app("hermes", "cat", other).returncode, 0)
+            self.assertEqual(as_app("hermes", "cat", photo).returncode, 0)
+            self.assertNotEqual(as_app("hermes", "touch", files / "new.txt").returncode, 0)
+            self.assertNotEqual(as_app("hermes", "touch", photo).returncode, 0)
             for name, uid in uids.items():
                 app = name.removeprefix("haven-")
                 self.assertEqual((root / "state" / app).stat().st_uid, uid)

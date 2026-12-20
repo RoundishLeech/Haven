@@ -1,0 +1,21 @@
+name: haven-hermes
+services:
+  hermes:
+    image: nousresearch/hermes-agent@sha256:23c880e74ba785f7a6a39455a712bf2a1d4c798d63aa29034919a1464383c68f
+    container_name: haven-app-hermes
+    command: ["gateway", "run"]
+    restart: "no"
+    security_opt: ["no-new-privileges:true"]
+    env_file: ["${SECRETS}/app.env"]
+    environment:
+      HERMES_UID: "${APP_UID}"
+      HERMES_GID: "${APP_GID}"
+    volumes:
+      - {type: bind, source: "${STATE}", target: /opt/data, bind: {create_host_path: false}}
+      - {type: bind, source: "${FILES}", target: /files, read_only: true, bind: {create_host_path: false}}
+    networks: [edge]
+    labels: {org.haven.app: hermes}
+networks:
+  edge:
+    name: haven-apps
+    external: true

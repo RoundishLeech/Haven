@@ -1,0 +1,28 @@
+{
+  "title": "Hermes Agent",
+  "description": "Personal AI agent",
+  "icon": "mdi-robot",
+  "web_host": "hermes",
+  "upstream": {
+    "container": "haven-app-hermes",
+    "port": 9120,
+    "health": "/"
+  },
+  "health_upstream": {
+    "container": "haven-app-hermes",
+    "port": 8642,
+    "health": "/health"
+  },
+  "auth": "forward",
+  "oidc": {
+    "client_type": "public",
+    "redirect_uris": [
+      {
+        "host": "hermes",
+        "path": "/auth/callback"
+      }
+    ]
+  },
+  "client_max_body_size": "100m",
+  "state_dirs": []
+}

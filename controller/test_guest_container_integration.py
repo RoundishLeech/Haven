@@ -190,7 +190,7 @@ HTTPServer(('0.0.0.0', %d), Handler).serve_forever()
             first_run.write_completed(root / "claim")
             apps = root / "apps"
             apps.mkdir()
-            for app in ("filestash", "openwebui"):
+            for app in ("filestash", "hermes", "openwebui"):
                 with patch.object(haven_app, "RECIPES", guest / "apps"):
                     data = haven_app.recipe(app)
                 (apps / f"{app}.conf").write_text(haven_app.nginx_route(app, data, hostname))
@@ -229,6 +229,8 @@ HTTPServer(('0.0.0.0', %d), Handler).serve_forever()
             self.assertTrue(result.startswith(
                 f"302 https://openwebui.{hostname}/outpost.goauthentik.io/start?"), result)
             self.assertTrue(fetch("filestash", "/", *status).startswith("302"))
+            self.assertTrue(fetch("hermes", "/", *status).startswith(
+                f"302 https://hermes.{hostname}/outpost.goauthentik.io/start?"))
             self.assertEqual(fetch("filestash", "/admin/", *status).strip(), "403")
             self.assertEqual(fetch("filestash", "/admin", "-b", "authorized=yes", *status).strip(), "403")
             headers = json.loads(fetch("openwebui", "/", "-b", "authorized=yes",

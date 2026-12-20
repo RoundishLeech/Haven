@@ -6,6 +6,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 
@@ -38,6 +39,81 @@ class HavenAppTests(unittest.TestCase):
     def test_recipes_are_valid(self):
         for app in haven_app.APPS:
             self.assertTrue(haven_app.recipe(app)["upstream"]["container"].startswith(f"haven-app-{app}"))
+
+    def test_hermes_recipe_is_pinned_and_limits_its_file_mount(self):
+        data = haven_app.recipe("hermes")
+        compose = (guest / "apps/hermes/compose.yml").read_text()
+        self.assertIn("image: nousresearch/hermes-agent@sha256:", compose)
+        self.assertIn('command: ["gateway", "run"]', compose)
+        self.assertIn("HERMES_UID:", compose)
+        self.assertIn("HERMES_GID:", compose)
+        self.assertIn('target: /files, read_only: true', compose)
+        self.assertNotIn("/var/run/docker.sock", compose)
+        self.assertNotIn("\n    ports:", compose)
+        self.assertEqual(data["upstream"]["port"], 9120)
+        self.assertEqual(data["health_upstream"]["port"], 8642)
+        self.assertEqual(data["oidc"]["client_type"], "public")
+        self.assertEqual(haven_app.APP_DEPENDENCIES["openwebui"], ("hermes",))
+        route = haven_app.nginx_route("hermes", data, "test.hvn.nz")
+        self.assertIn("set $app http://haven-app-hermes:9120;", route)
+
+    def test_hermes_waits_for_gateway_api_health(self):
+        data = haven_app.recipe("hermes")
+        with patch.object(haven_app, "container_states", return_value={"haven-app-hermes": "running"}), \
+                patch.object(haven_app, "nginx_fetch", return_value=SimpleNamespace(returncode=0)) as fetch:
+            haven_app.wait_healthy("hermes", data, timeout=1)
+        fetch.assert_called_once_with("http://haven-app-hermes:8642/health")
+
+    def test_openwebui_uses_hermes_api_and_not_openrouter(self):
+        compose = (guest / "apps/openwebui/compose.yml").read_text()
+        self.assertIn("http://haven-app-hermes:8642/v1", compose)
+        self.assertIn('OPENAI_API_KEY: "${HERMES_API_KEY}"', compose)
+        self.assertNotIn("openrouter.ai", compose)
+
+    def test_hermes_prepares_vultr_provider_and_authentik_config(self):
+        root = self.root / "sacred"
+        for path in ("state/hermes", "secrets/hermes", "files/photos"):
+            (root / path).mkdir(parents=True, exist_ok=True)
+        (root / "secrets/hermes/vultr-inference-api-key").write_text("vultr-test-key")
+        user = SimpleNamespace(pw_uid=61204, pw_gid=61204)
+        with patch.object(haven_app, "verify_disks"), patch.object(haven_app, "account", return_value=user):
+            private = haven_app.prepare("hermes", haven_app.recipe("hermes"), "test.hvn.nz")
+        config = (root / "state/hermes/config.yaml").read_text()
+        env = (root / "secrets/hermes/app.env").read_text()
+        self.assertIn("provider: custom", config)
+        self.assertIn("https://api.vultrinference.com/v1", config)
+        self.assertIn("${VULTR_INFERENCE_API_KEY}", config)
+        self.assertIn("default: deepseek-v4.1-flash-1214", config)
+        self.assertIn("backend: local", config)
+        self.assertIn("cwd: /files", config)
+        self.assertIn("public_url: \"https://hermes.test.hvn.nz\"", config)
+        self.assertIn("issuer: \"https://auth.test.hvn.nz/application/o/haven-hermes-oidc/\"", config)
+        self.assertIn(private["oidc_client_id"], config)
+        self.assertIn("VULTR_INFERENCE_API_KEY=vultr-test-key", env)
+        self.assertIn("API_SERVER_ENABLED=true", env)
+        self.assertIn("API_SERVER_HOST=0.0.0.0", env)
+        self.assertIn("API_SERVER_KEY=", env)
+
+    def test_hermes_requires_vultr_inference_key(self):
+        (self.root / "sacred/secrets/hermes").mkdir(parents=True)
+        with self.assertRaisesRegex(haven_app.AppError, "Vultr Serverless Inference API key is missing"):
+            haven_app.ensure_secrets("hermes")
+
+    def test_openwebui_receives_hermes_key_and_discards_openrouter_key(self):
+        root = self.root / "sacred"
+        for path in ("state/openwebui", "secrets/openwebui", "secrets/hermes", "files/photos"):
+            (root / path).mkdir(parents=True, exist_ok=True)
+        (root / "secrets/openwebui/openrouter-api-key").write_text("old-openrouter-key")
+        (root / "secrets/openwebui/app.env").write_text("OPENAI_API_KEY=old-openrouter-key\n")
+        (root / "secrets/hermes/app.env").write_text("API_SERVER_KEY=hermes-api-test-key\n")
+        user = SimpleNamespace(pw_uid=61203, pw_gid=61203)
+        with patch.object(haven_app, "verify_disks"), patch.object(haven_app, "account", return_value=user):
+            haven_app.prepare("openwebui", haven_app.recipe("openwebui"), "test.hvn.nz")
+        compose_env = (root / "config/openwebui/compose.env").read_text()
+        app_env = (root / "secrets/openwebui/app.env").read_text()
+        self.assertIn("HERMES_API_KEY=hermes-api-test-key", compose_env)
+        self.assertNotIn("OPENAI_API_KEY", app_env)
+        self.assertFalse((root / "secrets/openwebui/openrouter-api-key").exists())
 
     def test_bootstrap_module_uses_first_run_helper_when_adjacent_file_is_missing(self):
         scripts = self.root / "sbin"
@@ -359,7 +435,8 @@ class HavenAppTests(unittest.TestCase):
         for app in haven_app.APPS:
             for kind in ("state", "secrets"):
                 (self.root / "sacred" / kind / app / "data").mkdir(parents=True)
-        (self.root / "sacred/secrets/openwebui/openrouter-api-key").write_text("key")
+        (self.root / "sacred/secrets/openwebui/openrouter-api-key").write_text("old-key")
+        (self.root / "sacred/secrets/hermes/vultr-inference-api-key").write_text("vultr-key")
         (self.root / "sacred/files/photos").mkdir(parents=True)
         (self.root / "sacred/files/photos/keep.jpg").write_text("photo")
         self.install_record("filestash", published=True)
@@ -380,8 +457,9 @@ class HavenAppTests(unittest.TestCase):
         teardown.assert_called_once_with("filestash")
         for app in haven_app.APPS:
             self.assertEqual(list((self.root / "sacred/state" / app).iterdir()), [])
-        self.assertEqual([path.name for path in (self.root / "sacred/secrets/openwebui").iterdir()],
-                         ["openrouter-api-key"])
+        self.assertEqual(list((self.root / "sacred/secrets/openwebui").iterdir()), [])
+        self.assertEqual([path.name for path in (self.root / "sacred/secrets/hermes").iterdir()],
+                         ["vultr-inference-api-key"])
         self.assertEqual((self.root / "sacred/files/photos/keep.jpg").read_text(), "photo")
         self.assertEqual((scripts / "haven-app.py").read_bytes(), (guest / "haven-app.py").read_bytes())
         self.assertEqual(sorted(path.name for path in (scripts / "apps").iterdir()), sorted(haven_app.APPS))

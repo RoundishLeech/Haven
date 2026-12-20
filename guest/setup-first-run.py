@@ -41,7 +41,7 @@ AUTHENTIK = "ghcr.io/goauthentik/server:2026.11.0@sha256:2621c13c611ef730d1c8bbc
 HOMEPAGE = "ghcr.io/gethomepage/homepage:v2.9.1@sha256:62d91aa40aaa6ce04facb0d378d683f0b1e1b55c5d529153ecf589d87e5fd35e"
 CONTAINERS = ("haven-nginx", "haven-first-run", "haven-authentik-server",
               "haven-authentik-worker", "haven-postgresql", "haven-homepage")
-PILOT_APPS = ("filestash", "immich", "openwebui")
+PILOT_APPS = ("filestash", "immich", "openwebui", "hermes")
 # Inbound IPv4 the guest serves: SSH, authoritative DNS, HTTP redirect and HTTPS. IPv6 is not published.
 FIREWALL_ALLOW = (("tcp", "22"), ("udp", "53"), ("tcp", "53"), ("tcp", "80"), ("tcp", "443"))
 CONSOLE = Path("/dev/console")
@@ -427,9 +427,14 @@ def prepare_app_storage():
 
     filestash = accounts["filestash"].pw_uid
     immich = accounts["immich"].pw_uid
-    run("setfacl", "-m", f"u:{filestash}:rwx,u:{immich}:--x,d:u:{filestash}:rwx",
+    hermes = accounts["hermes"].pw_uid
+    run("setfacl", "-m",
+        f"u:{filestash}:rwx,u:{immich}:--x,u:{hermes}:rx,"
+        f"d:u:{filestash}:rwx,d:u:{hermes}:rx",
         str(SACRED / "files"))
-    run("setfacl", "-m", f"u:{filestash}:rwx,u:{immich}:rwx,d:u:{filestash}:rwx,d:u:{immich}:rwx",
+    run("setfacl", "-m",
+        f"u:{filestash}:rwx,u:{immich}:rwx,u:{hermes}:rx,"
+        f"d:u:{filestash}:rwx,d:u:{immich}:rwx,d:u:{hermes}:rx",
         str(SACRED / "files/photos"))
 
 
