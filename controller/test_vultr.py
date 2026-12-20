@@ -255,6 +255,59 @@ class LifecycleTests(Base):
             "sacred": {"size_gb": 20, "device": "/dev/disk/by-id/virtio-syd-sacred"}})
         self.assertEqual(self.client.log[-1], ("dns-create", "haven1", "8.8.8.8"))
 
+    def test_deploy_waits_for_unlock_and_previous_attachment(self):
+        get = self.client.get
+        instance_states = iter(("locked", "ok", "locked", "ok"))
+        first_attachment_reads = 0
+
+        def read(path, key):
+            nonlocal first_attachment_reads
+            result = get(path, key)
+            if key == "instance":
+                result["server_status"] = next(instance_states)
+                self.client.log.append(("instance-status", result["server_status"]))
+            if key == "block" and result["id"] == BLOCKS[0] and ("attach", BLOCKS[0]) in self.client.log:
+                first_attachment_reads += 1
+                if first_attachment_reads == 1:
+                    result["attached_to_instance"] = ""
+                self.client.log.append(("attachment", result["attached_to_instance"]))
+            return result
+
+        with patch.object(self.client, "get", side_effect=read):
+            vultr.deploy(REQUEST, self.client, self.azure)
+
+        self.assertEqual(self.client.log[4:12], [
+            ("instance-status", "locked"), ("instance-status", "ok"), ("attach", BLOCKS[0]),
+            ("attachment", ""), ("attachment", INSTANCE),
+            ("instance-status", "locked"), ("instance-status", "ok"), ("attach", BLOCKS[1]),
+        ])
+
+    def test_deploy_checks_attachment_after_connection_loss_without_replaying_post(self):
+        for attached in (True, False):
+            with self.subTest(attached=attached):
+                client = FakeVultr()
+                azure = FakeAzure(client.log)
+                attach = client.attach_block
+
+                def disconnect(block_id, instance_id):
+                    if block_id == BLOCKS[0]:
+                        if attached:
+                            attach(block_id, instance_id)
+                        raise vultr.VultrConnectionError("connection failed")
+                    attach(block_id, instance_id)
+
+                with patch.object(client, "attach_block", side_effect=disconnect) as send:
+                    if attached:
+                        vultr.deploy(REQUEST, client, azure)
+                    else:
+                        with self.assertRaisesRegex(haven.ControllerError,
+                                                    "connection failed; could not confirm attachment"):
+                            vultr.deploy(REQUEST, client, azure)
+                expected = BLOCKS if attached else BLOCKS[:1]
+                self.assertEqual([attempt.args for attempt in send.call_args_list],
+                                 [(block_id, INSTANCE) for block_id in expected])
+                self.assertEqual(bool(azure.records), attached)
+
     def test_existing_resources_block_creation(self):
         self.client.blocks.append({"id": BLOCKS[0], "label": vultr.block_label(REQUEST, "sacred"),
                                    "attached_to_instance": ""})

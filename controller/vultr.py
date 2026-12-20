@@ -27,6 +27,10 @@ PUBLIC_PORTS = {("udp", "53"), ("tcp", "53"), ("tcp", "80"), ("tcp", "443")}
 DNS_CACHE_WAIT = DNS_TTL + 30
 
 
+class VultrConnectionError(ControllerError):
+    pass
+
+
 def uuid(value, name):
     if not isinstance(value, str) or not re.fullmatch(UUID, value):
         raise ControllerError(f"{name} must be a lowercase Vultr UUID")
@@ -109,7 +113,7 @@ class VultrClient:
             with error:
                 raise http_error(f"{name}: HTTP {error.code}", error, self.token) from None
         except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException):
-            raise ControllerError(f"{name}: connection failed") from None
+            raise VultrConnectionError(f"{name}: connection failed") from None
         except (ValueError, UnicodeError):
             raise ControllerError(f"{name}: invalid JSON response") from None
 
@@ -304,17 +308,35 @@ def wait_for_instance(request, client, instance_id):
         instance = client.get(f"/instances/{instance_id}", "instance")
         if instance.get("id") != instance_id or instance.get("label") != request["hostname"]:
             raise ControllerError("Vultr instance identity changed; inspect manually")
-        if instance.get("status") != "active" or instance.get("power_status") != "running":
+        if (instance.get("status"), instance.get("power_status"), instance.get("server_status")) != (
+                "active", "running", "ok"):
             return None
         return public_ipv4(instance.get("main_ip"))
-    return poll(ready, 120, "timed out waiting for the Vultr instance and its public IPv4")
+    return poll(ready, 120, "timed out waiting for the Vultr instance to be active, running and unlocked "
+                "with a public IPv4")
 
 
-def wait_for_attachment(client, block_ids, instance_id):
+def attach_and_confirm(client, block_id, instance_id):
     def ready():
-        return all(client.get(f"/blocks/{block_id}", "block").get("attached_to_instance") == instance_id
-                   for block_id in block_ids.values())
-    poll(ready, 60, "timed out waiting for Vultr to report both volumes attached")
+        block = client.get(f"/blocks/{block_id}", "block")
+        if block.get("id") != block_id:
+            raise ControllerError("Vultr block identity changed; inspect manually")
+        attached = block.get("attached_to_instance")
+        if not isinstance(attached, str) or attached not in ("", instance_id):
+            raise ControllerError(f"Vultr volume {block_id} has an unexpected attachment; inspect manually")
+        return attached == instance_id
+
+    timeout = f"timed out waiting for Vultr to report volume {block_id} attached"
+    try:
+        client.attach_block(block_id, instance_id)
+    except VultrConnectionError as error:
+        try:
+            poll(ready, 60, timeout)
+        except ControllerError as check_error:
+            raise ControllerError(f"{error}; could not confirm attachment: {check_error}") from None
+        print(f"{error}; Vultr confirmed the attachment without a retry.", flush=True)
+    else:
+        poll(ready, 60, timeout)
 
 
 def check_user_data(request):
@@ -367,10 +389,9 @@ def deploy(request, client, azure):
     azure.check_available(label)
     instance_id, block_ids = create(request, client)
     try:
-        address = wait_for_instance(request, client, instance_id)
         for role in ROLES:
-            client.attach_block(block_ids[role], instance_id)
-        wait_for_attachment(client, block_ids, instance_id)
+            address = wait_for_instance(request, client, instance_id)
+            attach_and_confirm(client, block_ids[role], instance_id)
         azure.check_available(label)
         records = azure.create_delegation(label, address)
     except (AzureError, ControllerError, KeyboardInterrupt) as error:
