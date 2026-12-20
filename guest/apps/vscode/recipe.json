@@ -1,0 +1,10 @@
+{
+  "title": "VS Code",
+  "description": "Code editor and terminal",
+  "icon": "mdi-microsoft-visual-studio-code",
+  "upstream": {"container": "haven-app-vscode", "port": 8080, "health": "/healthz"},
+  "auth": "forward",
+  "build": true,
+  "client_max_body_size": "1g",
+  "state_dirs": ["workspace"]
+}

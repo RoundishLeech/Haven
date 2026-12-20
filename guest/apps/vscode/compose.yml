@@ -1,0 +1,26 @@
+name: haven-vscode
+services:
+  vscode:
+    # Built locally by haven-app from this recipe's Dockerfile.
+    image: haven-app-vscode:local
+    pull_policy: never
+    container_name: haven-app-vscode
+    user: "${APP_UID}:${APP_GID}"
+    restart: "no"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # NGINX's Authentik forward auth is the only sign-in, so code-server's own password is off.
+    command: ["--bind-addr", "0.0.0.0:8080", "--auth", "none", "--disable-telemetry",
+              "--disable-update-check", "/home/coder/workspace"]
+    environment:
+      HOME: /home/coder
+    volumes:
+      # The whole home (workspace, settings, extensions) is on the sacred disk and kept by dev-reset.
+      - {type: bind, source: "${STATE}", target: /home/coder, bind: {create_host_path: false}}
+      - {type: bind, source: "${FILES}", target: /files, bind: {create_host_path: false}}
+    networks: [edge]
+    labels: {org.haven.app: vscode}
+networks:
+  edge:
+    name: haven-apps
+    external: true
