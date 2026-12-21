@@ -45,6 +45,11 @@ PILOT_APPS = ("filestash", "immich", "openwebui", "hermes")
 # Inbound IPv4 the guest serves: SSH, authoritative DNS, HTTP redirect and HTTPS. IPv6 is not published.
 FIREWALL_ALLOW = (("tcp", "22"), ("udp", "53"), ("tcp", "53"), ("tcp", "80"), ("tcp", "443"))
 CONSOLE = Path("/dev/console")
+FALCO_VERSION = "0.45.2"
+# Fingerprint 478B2FBBC75F4237B731DA4365106822B35B1B1F, published in Falco's 2026 key rotation.
+FALCO_KEY = "falcosecurity-B35B1B1F.asc"
+KEYRINGS = Path("/usr/share/keyrings")
+APT_SOURCES = Path("/etc/apt/sources.list.d")
 
 
 def progress(message):
@@ -394,6 +399,29 @@ def install_packages():
     run("systemctl", "enable", "--now", "systemd-timesyncd.service")
 
 
+def install_security_tools():
+    """Install ClamAV for scheduled scans and Falco for runtime monitoring on the host."""
+    keyring = KEYRINGS / FALCO_KEY
+    write(keyring, (SCRIPTS / FALCO_KEY).read_text(encoding="ascii"), 0o644)
+    write(APT_SOURCES / "falcosecurity.sources",
+          "Types: deb\nURIs: https://download.falco.org/packages/deb\nSuites: stable\n"
+          f"Components: main\nSigned-By: {keyring}\n", 0o644)
+    env = os.environ.copy()
+    # Falco's package enables and starts falco-modern-bpf.service; rule auto-updates stay off.
+    env.update(DEBIAN_FRONTEND="noninteractive", FALCO_FRONTEND="noninteractive",
+               FALCO_DRIVER_CHOICE="modern_ebpf", FALCOCTL_ENABLED="no")
+    run("apt-get", "-o", "APT::Update::Error-Mode=any", "update", env=env)
+    run("apt-get", "-o", "DPkg::Lock::Timeout=600", "install", "-y", "--no-install-recommends",
+        "clamav", "clamav-freshclam", f"falco={FALCO_VERSION}", env=env)
+    run("systemctl", "enable", "--now", "clamav-freshclam.service", "falco-modern-bpf.service")
+    # A failing probe makes the unit restart after 15 seconds, so check after that window.
+    time.sleep(20)
+    status = run("systemctl", "show", "-p", "ActiveState", "-p", "NRestarts", "--value",
+                 "falco-modern-bpf.service", capture=True).stdout.split()
+    if status != ["active", "0"]:
+        raise RuntimeError(f"Falco runtime monitoring did not start cleanly: {status}")
+
+
 def configure_firewall():
     # Replace whatever firewall the provider image shipped with Haven's own rule set.
     run("ufw", "--force", "reset")
@@ -584,6 +612,54 @@ TimeoutStopSec=30
 """, 0o644)
     write(SYSTEMD / "haven-cert-renew.service", renewal, 0o644)
     write(SYSTEMD / "haven-cert-renew.timer", timer, 0o644)
+    # Report-only: detections or scan errors fail the unit and are listed in the journal.
+    # clamscan parses untrusted files, so it runs unprivileged with read-only filesystem
+    # access, no network, and only the capability to read every file.
+    write(SYSTEMD / "haven-malware-scan.service", """[Unit]
+Description=Haven scheduled malware scan of bootstrap and sacred disks
+After=srv-haven-bootstrap.mount srv-haven-sacred.mount
+RequiresMountsFor=/srv/haven/bootstrap /srv/haven/sacred
+[Service]
+Type=oneshot
+ExecStartPre=+/usr/bin/python3 /usr/local/lib/haven/setup-runtime.py --verify-mount
+ExecStartPre=+/usr/bin/python3 /usr/local/lib/haven/setup-runtime.py --verify-sacred-mount
+ExecStart=/usr/bin/clamscan --recursive --infected --cross-fs=no /srv/haven/bootstrap /srv/haven/sacred
+User=clamav
+Group=clamav
+AmbientCapabilities=CAP_DAC_READ_SEARCH
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+Nice=19
+IOSchedulingClass=idle
+CPUSchedulingPolicy=batch
+""", 0o644)
+    write(SYSTEMD / "haven-malware-scan.timer", """[Unit]
+Description=Nightly Haven malware scan
+[Timer]
+OnCalendar=*-*-* 02:30:00
+RandomizedDelaySec=30m
+Persistent=true
+[Install]
+WantedBy=timers.target
+""", 0o644)
 
 
 def setup():
@@ -613,6 +689,7 @@ def setup():
         write(path, content)
         os.chown(path, 1000, 1000)
     provision("Installing storage, DNS, certificate and time-sync packages", install_packages)
+    provision("Installing ClamAV malware scanning and Falco runtime monitoring", install_security_tools)
     verify_disks()
     provision("Preparing pilot app accounts and sacred storage", prepare_app_storage)
     provision("Waiting for clock synchronization (up to 2 minutes)", wait_for_clock)
@@ -651,6 +728,7 @@ CMD ["python", "/app/first-run.py"]
     run("systemctl", "enable", "haven-pilot.service")
     run("systemctl", "enable", "--now", "haven-apps.service")
     run("systemctl", "enable", "--now", "haven-cert-renew.timer")
+    run("systemctl", "enable", "--now", "haven-malware-scan.timer")
     progress(f"Provisioning complete. Open https://{hostname}/ and use the claim code on this console.")
 
 
