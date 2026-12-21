@@ -3,7 +3,13 @@
 
 import argparse
 import base64
+import contextlib
+import datetime
+import email.message
+import email.policy
+import email.utils
 import fcntl
+import hashlib
 import importlib.util
 import json
 import os
@@ -11,13 +17,17 @@ import pwd
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import textwrap
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import zoneinfo
 from pathlib import Path
 
 SCRIPTS = Path("/usr/local/lib/haven")
@@ -271,7 +281,7 @@ def filestash_config(host, backend_secret):
     }
 
 
-def immich_config(host, private):
+def immich_config(host, private, *, password_login=False):
     return {
         "oauth": {
             "enabled": True, "issuerUrl": f"https://auth.{host}/application/o/haven-immich-oidc/",
@@ -280,11 +290,32 @@ def immich_config(host, private):
             "signingAlgorithm": "HS256", "scope": "openid email profile",
             "mobileOverrideEnabled": False,
         },
-        "passwordLogin": {"enabled": False},
+        # Enabled only while haven-app signs in as the owner to create the Pictures library.
+        "passwordLogin": {"enabled": password_login},
         "machineLearning": {"enabled": False},
         "newVersionCheck": {"enabled": False},
         "server": {"externalDomain": f"https://immich.{host}"},
+        # files/Pictures is scanned nightly; watching would miss changes made over SMB or SFTP anyway.
+        "library": {"scan": {"enabled": True, "cronExpression": "0 0 * * *"},
+                    "watch": {"enabled": False}},
     }
+
+
+def write_immich_config(host, private, *, password_login=False):
+    write_file(paths("immich")["secrets"] / "immich.json",
+               json.dumps(immich_config(host, private, password_login=password_login), indent=2),
+               0o640, 0, account("immich").pw_gid)
+
+
+def ensure_pictures(location, user):
+    """Create files/Pictures, which Immich reads as an external library, and grant Immich read access."""
+    pictures = location["files"] / "Pictures"
+    if pictures.is_symlink():
+        raise AppError(f"{pictures} must be a directory, not a symbolic link")
+    if not pictures.exists():
+        pictures.mkdir()
+        pictures.chmod(0o770)
+    run("setfacl", "-R", "-m", f"u:{user.pw_uid}:rX,d:u:{user.pw_uid}:rX", str(pictures))
 
 
 def prepare(app, data, host):
@@ -305,8 +336,8 @@ def prepare(app, data, host):
             write_file(config, json.dumps(filestash_config(host, env["LOCAL_BACKEND_SECRET"]), indent=2),
                        0o600, user.pw_uid, user.pw_gid)
     elif app == "immich":
-        write_file(location["secrets"] / "immich.json", json.dumps(immich_config(host, private), indent=2),
-                   0o640, 0, user.pw_gid)
+        ensure_pictures(location, user)
+        write_immich_config(host, private)
     elif app == "mail":
         mailbox_username(load_json(OWNER, {}), host)
         bulwark_state = location["state"] / "bulwark"
@@ -824,6 +855,73 @@ def immich_admin(private):
         raise AppError("could not create the Immich owner account")
 
 
+def container_request(container, port, method, path, body=None, *, headers=None,
+                      limit=4 * 1024 * 1024, timeout=60):
+    """Call an app container directly on the apps network; JSON bodies are encoded here."""
+    address = run("docker", "inspect", "-f",
+                  "{{(index .NetworkSettings.Networks \"" + APPS_NETWORK + "\").IPAddress}}",
+                  container, capture=True).stdout.strip()
+    headers = dict(headers or {})
+    if body is not None and not isinstance(body, bytes):
+        body = json.dumps(body).encode("utf-8")
+        headers.setdefault("Content-Type", "application/json")
+    request = urllib.request.Request(f"http://{address}:{port}{path}", data=body,
+                                     headers=headers, method=method)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    try:
+        with opener.open(request, timeout=timeout) as response:
+            content = response.read(limit + 1)
+    except urllib.error.HTTPError as error:
+        raise AppError(f"{container} {method} {path} returned HTTP {error.code}") from None
+    except (urllib.error.URLError, TimeoutError):
+        raise AppError(f"{container} {method} {path} could not be reached") from None
+    if len(content) > limit:
+        raise AppError(f"{container} response exceeded the size limit")
+    return json.loads(content) if content else None
+
+
+def immich_pictures_library(host, data, private, record):
+    """Create the owner's external library over files/Pictures and start its first scan.
+
+    Immich has no other way to create a library, so password sign-in is enabled for the owner's
+    admin account only while these requests run."""
+    if record.get("pictures_library"):
+        return
+
+    def restart(password_login):
+        write_immich_config(host, private, password_login=password_login)
+        compose("immich", "up", "--detach", "--pull", "never", "--force-recreate", "--no-deps", "server")
+        wait_healthy("immich", data)
+
+    owner = json.loads(OWNER.read_text(encoding="utf-8"))
+    log("immich: temporarily enabling password sign-in to create the Pictures library.")
+    try:
+        restart(True)
+        session = container_request("haven-app-immich", 2283, "POST", "/api/auth/login", {
+            "email": owner["external_email"].strip().lower(), "password": private["admin_password"]})
+        auth = {"Authorization": "Bearer " + session["accessToken"]}
+        try:
+            libraries = container_request("haven-app-immich", 2283, "GET", "/api/libraries", headers=auth)
+            library = next((item for item in libraries if "/pictures" in item.get("importPaths", [])), None)
+            if library is None:
+                library = container_request("haven-app-immich", 2283, "POST", "/api/libraries", {
+                    "ownerId": session["userId"], "name": "Pictures", "importPaths": ["/pictures"],
+                    "exclusionPatterns": []}, headers=auth)
+            container_request("haven-app-immich", 2283, "POST", f"/api/libraries/{library['id']}/scan",
+                              headers=auth)
+        finally:
+            try:
+                container_request("haven-app-immich", 2283, "POST", "/api/auth/logout", headers=auth)
+            except AppError as error:
+                log(f"immich: sign-out failed ({error}); remove the extra session under "
+                    "Account Settings > Authorized devices.")
+        record["pictures_library"] = library["id"]
+        save_record("immich", record)
+    finally:
+        log("immich: disabling password sign-in again.")
+        restart(False)
+
+
 def mailbox_username(owner, host):
     username = owner.get("authentik_username")
     if not isinstance(username, str):
@@ -1107,6 +1205,7 @@ def deploy(app, data, host, private, record, *, recreate):
     check_auth(app, data, host)
     if app == "immich":
         immich_admin(private)
+        immich_pictures_library(host, data, private, record)
     record["published"] = True
     save_record(app, record)
     publish_homepage(host)
@@ -1207,6 +1306,541 @@ def install_all():
     return failed
 
 
+# Demo data: an optional, fictional story for pilot demonstrations, seeded only on request.
+
+def demo_pack_path():
+    return SCRIPTS / "demo"
+
+
+def demo_manifest_path():
+    return SACRED / "state/demo-data/manifest.json"
+
+
+DEMO_REFERENCE = re.compile(r"(today|repair|agm|monday)(?:([+-])([0-9]{1,3}))?")
+DEMO_TOKEN = re.compile(r"\{(owner_first|owner_name|date:[a-z0-9+-]+)\}")
+WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+MONTHS = ("January", "February", "March", "April", "May", "June", "July", "August", "September",
+          "October", "November", "December")
+MAIL_KEYWORDS = {"seen": "$seen", "flagged": "$flagged", "answered": "$answered"}
+JMAP_USING = ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail",
+              "urn:ietf:params:jmap:calendars", "urn:ietf:params:jmap:contacts"]
+
+
+def demo_references(anchor):
+    """Named story dates: the next Repair Café is a Saturday at least eight days away, and the AGM a
+    Thursday at least 22 days away, so the planning mail always reads as upcoming."""
+    def next_weekday(earliest, weekday):
+        return earliest + datetime.timedelta(days=(weekday - earliest.weekday()) % 7)
+    return {
+        "today": anchor,
+        "repair": next_weekday(anchor + datetime.timedelta(days=8), 5),
+        "agm": next_weekday(anchor + datetime.timedelta(days=22), 3),
+        "monday": anchor - datetime.timedelta(days=anchor.weekday()),
+    }
+
+
+def demo_day(reference, references):
+    match = DEMO_REFERENCE.fullmatch(reference)
+    if not match:
+        raise AppError(f"invalid demo date reference {reference!r}")
+    offset = int(match.group(3) or 0) * (-1 if match.group(2) == "-" else 1)
+    return references[match.group(1)] + datetime.timedelta(days=offset)
+
+
+def demo_moment(day, clock, references, zone):
+    hour, minute = (int(part) for part in clock.split(":"))
+    return datetime.datetime.combine(demo_day(day, references), datetime.time(hour, minute), zone)
+
+
+def demo_text(text, owner, references):
+    first = owner.get("first_name", "").strip() or "there"
+    full = f"{owner.get('first_name', '')} {owner.get('surname', '')}".strip() or "the general manager"
+
+    def substitute(match):
+        token = match.group(1)
+        if token == "owner_first":
+            return first
+        if token == "owner_name":
+            return full
+        day = demo_day(token[5:], references)
+        return f"{WEEKDAYS[day.weekday()]} {day.day} {MONTHS[day.month - 1]}"
+    return DEMO_TOKEN.sub(substitute, text)
+
+
+def pdf_document(text):
+    """Render text as a small A4 PDF: '# ' is the title, '## ' a heading, and lines containing
+    runs of spaces are set in Courier so tables stay aligned. Characters outside Windows-1252
+    become '?'."""
+    def escape(line):
+        data = line.encode("cp1252", errors="replace")
+        return data.replace(b"\\", b"\\\\").replace(b"(", b"\\(").replace(b")", b"\\)")
+
+    lines = []
+    title = "Document"
+    for raw in text.splitlines():
+        if raw.startswith("# "):
+            title = raw[2:].strip()
+            lines.append(("F2", 16, 26, raw[2:].strip()))
+        elif raw.startswith("## "):
+            lines.append(("F2", 12, 22, raw[3:].strip()))
+        elif not raw.strip():
+            lines.append(("F1", 10, 7, ""))
+        elif "  " in raw.strip():
+            lines += [("F3", 8.5, 11, part) for part in textwrap.wrap(raw, 90, drop_whitespace=False) or [""]]
+        else:
+            lines += [("F1", 10, 13.5, part) for part in textwrap.wrap(raw, 95)]
+    pages, current, y = [], [], 786
+    for font, size, leading, line in lines:
+        if y - leading < 56 and current:
+            pages.append(current)
+            current, y = [], 786
+        y -= leading
+        if line:
+            current.append(b"BT /%s %g Tf 56 %g Td (%s) Tj ET" % (font.encode(), size, y, escape(line)))
+    pages.append(current)
+
+    objects = [b"<< /Type /Catalog /Pages 2 0 R >>", None]
+    fonts = b"".join(b"/%s %d 0 R " % (name, 3 + index) for index, name in enumerate((b"F1", b"F2", b"F3")))
+    for base in (b"Helvetica", b"Helvetica-Bold", b"Courier"):
+        objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /%s /Encoding /WinAnsiEncoding >>" % base)
+    kids = []
+    for page in pages:
+        stream = b"\n".join(page)
+        objects.append(b"<< /Length %d >>\nstream\n%s\nendstream" % (len(stream), stream))
+        objects.append(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << %s>> >> "
+                       b"/Contents %d 0 R >>" % (fonts, len(objects)))
+        kids.append(b"%d 0 R" % len(objects))
+    objects[1] = b"<< /Type /Pages /Kids [%s] /Count %d >>" % (b" ".join(kids), len(kids))
+    objects.append(b"<< /Title (%s) /Producer (Haven demo data) >>" % escape(title))
+    output = bytearray(b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n")
+    offsets = []
+    for number, body in enumerate(objects, 1):
+        offsets.append(len(output))
+        output += b"%d 0 obj\n%s\nendobj\n" % (number, body)
+    xref = len(output)
+    output += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+    output += b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
+    output += b"trailer\n<< /Size %d /Root 1 0 R /Info %d 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (
+        len(objects) + 1, len(objects), xref)
+    return bytes(output)
+
+
+def demo_messages(text):
+    """Parse mail.txt: '=== key', headers, a blank line and the body, per message."""
+    messages = []
+    for block in re.split(r"^=== ", text, flags=re.MULTILINE)[1:]:
+        key, _, rest = block.partition("\n")
+        head, _, body = rest.partition("\n\n")
+        message = {"key": key.strip(), "body": body.strip() + "\n"}
+        for line in head.splitlines():
+            name, _, value = line.partition(":")
+            message[name.strip().lower()] = value.strip()
+        messages.append(message)
+    return messages
+
+
+def demo_pack():
+    story_path = demo_pack_path() / "story.json"
+    if not story_path.is_file():
+        raise AppError("this Haven's haven-app has no demo pack; run 'sudo haven-app dev-reset' "
+                       "to install the newest release, then run seed-demo again")
+    story = json.loads(story_path.read_text(encoding="utf-8"))
+    story["messages"] = demo_messages((demo_pack_path() / "mail.txt").read_text(encoding="utf-8"))
+    story["credits"] = json.loads((demo_pack_path() / "photos/manifest.json").read_text(encoding="utf-8"))
+    return story
+
+
+def demo_document(document, owner, references):
+    text = demo_text((demo_pack_path() / document["source"]).read_text(encoding="utf-8"), owner, references)
+    if document["path"].endswith(".pdf"):
+        return pdf_document(text)
+    return text.encode("utf-8")
+
+
+def demo_credits(credits):
+    lines = ["Photo credits", "=============", "", credits["note"], ""]
+    for photo in credits["photos"]:
+        lines += [photo["file"], f"  {photo['title']} by {photo['creator']}, {photo['license']}",
+                  f"  {photo['source']}", ""]
+    return "\n".join(lines).encode("utf-8")
+
+
+def demo_parts(relative):
+    parts = Path(relative).parts
+    if not parts or Path(relative).is_absolute() or any(part in ("", ".", "..") for part in parts):
+        raise AppError(f"invalid demo file path {relative!r}")
+    return parts
+
+
+def open_files_folder(parts, *, create):
+    """Open files/<parts> without following symbolic links, which app accounts could plant in
+    files/; returns a directory descriptor."""
+    fd = os.open(SACRED / "files", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in parts:
+            created = False
+            if create:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(part, 0o770, dir_fd=fd)
+                    created = True
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            if created:
+                # Group bits set the ACL mask, so app accounts keep their inherited access.
+                os.fchmod(fd, 0o770)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def place_demo_file(relative, content, when, manifest):
+    """Write a demo file unless something is already there; returns created, present or kept."""
+    parts = demo_parts(relative)
+    digest = hashlib.sha256(content).hexdigest()
+    try:
+        folder = open_files_folder(parts[:-1], create=True)
+    except OSError as error:
+        raise AppError(f"could not open the folder for files/{relative}: {error.strerror}") from None
+    try:
+        try:
+            fd = os.open(parts[-1], os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o660,
+                         dir_fd=folder)
+        except FileExistsError:
+            return "present" if manifest["files"].get(relative) == digest else "kept"
+        with os.fdopen(fd, "wb") as file:
+            os.fchmod(file.fileno(), 0o660)
+            file.write(content)
+            file.flush()
+            os.utime(file.fileno(), (when.timestamp(), when.timestamp()))
+    finally:
+        os.close(folder)
+    manifest["files"][relative] = digest
+    return "created"
+
+
+def seed_demo_files(story, owner, references, zone, manifest):
+    counts = {"created": 0, "present": 0, "kept": 0}
+    items = [(document["path"], demo_document(document, owner, references),
+              demo_moment(document["day"], document["time"], references, zone))
+             for document in story["documents"]]
+    items += [("Pictures/Demo/" + photo["file"], (demo_pack_path() / "photos" / photo["file"]).read_bytes(),
+               demo_moment(photo["day"], photo["time"], references, zone))
+              for photo in story["photos"]]
+    items.append(("Pictures/Demo/CREDITS.txt", demo_credits(story["credits"]),
+                  demo_moment("today", "08:00", references, zone)))
+    try:
+        for relative, content, when in items:
+            result = place_demo_file(relative, content, when, manifest)
+            counts[result] += 1
+            if result == "kept":
+                log(f"demo: files/{relative} already exists and was left unchanged.")
+    finally:
+        write_file(demo_manifest_path(), json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    if record_path("immich").exists():
+        ensure_pictures(paths("immich"), account("immich"))
+    log(f"demo: files: {counts['created']} created, {counts['present']} already present, "
+        f"{counts['kept']} left unchanged.")
+
+
+def remove_demo_files():
+    """Delete demo files the owner has not changed, then their empty folders and the manifest."""
+    manifest = load_json(demo_manifest_path())
+    if manifest is None:
+        return
+    folders = set()
+    for relative, digest in manifest.get("files", {}).items():
+        parts = demo_parts(relative)
+        folders.update(parts[:index] for index in range(1, len(parts)))
+        try:
+            folder = open_files_folder(parts[:-1], create=False)
+        except OSError:
+            continue
+        try:
+            fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+            with os.fdopen(fd, "rb") as file:
+                unchanged = (stat.S_ISREG(os.fstat(file.fileno()).st_mode)
+                             and hashlib.sha256(file.read()).hexdigest() == digest)
+            if unchanged:
+                os.unlink(parts[-1], dir_fd=folder)
+        except OSError:
+            pass
+        finally:
+            os.close(folder)
+    for parts in sorted(folders, key=len, reverse=True):
+        if parts == ("Pictures",):
+            continue
+        with contextlib.suppress(OSError):
+            parent = open_files_folder(parts[:-1], create=False)
+            try:
+                os.rmdir(parts[-1], dir_fd=parent)
+            finally:
+                os.close(parent)
+    demo_manifest_path().unlink()
+    log("demo: deleted unchanged demo files.")
+
+
+def demo_email(message, contacts, owner_address, owner, references, zone, story):
+    def address(key):
+        if key == "owner":
+            return email.utils.formataddr((
+                f"{owner.get('first_name', '')} {owner.get('surname', '')}".strip(), owner_address))
+        contact = contacts[key]
+        return email.utils.formataddr((f"{contact['given']} {contact['surname']}", contact["email"]))
+
+    def message_id(key):
+        return f"<{key}.demo@neteenergy.example>"
+
+    by_key = {item["key"]: item for item in story["messages"]}
+    result = email.message.EmailMessage()
+    result["From"] = address(message["from"])
+    result["To"] = ", ".join(address(key.strip()) for key in message["to"].split(","))
+    if message.get("cc"):
+        result["Cc"] = ", ".join(address(key.strip()) for key in message["cc"].split(","))
+    result["Subject"] = message["subject"]
+    day, _, clock = message["day"].partition(" ")
+    sent = demo_moment(day, clock, references, zone)
+    result["Date"] = email.utils.format_datetime(sent)
+    result["Message-ID"] = message_id(message["key"])
+    chain, parent = [], message.get("reply")
+    while parent:
+        chain.insert(0, message_id(parent))
+        parent = by_key[parent].get("reply")
+    if chain:
+        result["In-Reply-To"] = chain[-1]
+        result["References"] = " ".join(chain)
+    result.set_content(demo_text(message["body"], owner, references))
+    documents = {item["key"]: item for item in story["documents"]}
+    for attachment in filter(None, (item.strip() for item in message.get("attach", "").split(","))):
+        kind, _, name = attachment.partition(":")
+        if kind == "doc":
+            document = documents[name]
+            filename = Path(document["path"]).name
+            subtype = ("application", "pdf") if filename.endswith(".pdf") else ("text", "plain")
+            content = demo_document(document, owner, references)
+            if subtype[0] == "text":
+                result.add_attachment(content.decode("utf-8"), filename=filename)
+                continue
+        else:
+            filename, subtype = name, ("image", "jpeg")
+            content = (demo_pack_path() / "photos" / name).read_bytes()
+        result.add_attachment(content, maintype=subtype[0], subtype=subtype[1], filename=filename)
+    return result.as_bytes(policy=email.policy.SMTP), sent
+
+
+@contextlib.contextmanager
+def stalwart_recovery_window():
+    """Run Stalwart with a fresh one-time recovery admin, then clear it and recreate Stalwart."""
+    recovery_path = paths("mail")["secrets"] / "stalwart.env"
+    password = secrets.token_urlsafe(32)
+    try:
+        write_file(recovery_path, f"STALWART_RECOVERY_ADMIN=admin:{password}\n")
+        compose("mail", "up", "--detach", "--pull", "never", "--force-recreate", "--no-deps", "stalwart")
+        wait_stalwart(ready=True)
+        yield password
+    finally:
+        write_file(recovery_path, "")
+        compose("mail", "up", "--detach", "--pull", "never", "--force-recreate", "--no-deps", "stalwart")
+        wait_stalwart(ready=True)
+
+
+class DemoJmap:
+    """JMAP as the owner, signed in through Stalwart's master-user syntax with the recovery admin."""
+
+    def __init__(self, login, password):
+        credentials = base64.b64encode(f"{login}%admin:{password}".encode("utf-8")).decode("ascii")
+        self.headers = {"Authorization": "Basic " + credentials}
+        session = self.request("GET", "/jmap/session")
+        self.using = [name for name in JMAP_USING if name in session.get("capabilities", {})]
+        self.account = session.get("primaryAccounts", {}).get("urn:ietf:params:jmap:mail")
+        if not self.account:
+            raise AppError("Stalwart did not open a mail session for the owner")
+        self.api = urllib.parse.urlsplit(session.get("apiUrl", "/jmap/")).path or "/jmap/"
+        upload = urllib.parse.urlsplit(session.get("uploadUrl", "/jmap/upload/{accountId}/")).path
+        self.upload_path = urllib.parse.unquote(upload).replace("{accountId}", self.account)
+
+    def request(self, method, path, body=None, headers=None):
+        return container_request("haven-app-mail-stalwart", 8080, method, path, body,
+                                 headers={**self.headers, **(headers or {})}, limit=16 * 1024 * 1024)
+
+    def call(self, name, arguments):
+        response = self.request("POST", self.api, {
+            "using": self.using,
+            "methodCalls": [[name, {"accountId": self.account, **arguments}, "0"]]})
+        method, result, _ = response["methodResponses"][0]
+        if method == "error":
+            raise AppError(f"Stalwart rejected {name}: {result.get('type', 'unknown error')}")
+        return result
+
+    def upload(self, content, content_type):
+        return self.request("POST", self.upload_path, content, {"Content-Type": content_type})["blobId"]
+
+    def missing(self, kind, created):
+        """Keys whose recorded object no longer exists, plus keys never created."""
+        ids = list(created.values())
+        found = set()
+        if ids:
+            result = self.call(f"{kind}/get", {"ids": ids, "properties": ["id"]})
+            found = {item["id"] for item in result["list"]}
+        return {key for key, value in created.items() if value not in found}
+
+    def container(self, kind, name):
+        """The default calendar or address book, created if the account has none yet."""
+        items = self.call(f"{kind}/get", {"ids": None})["list"]
+        if items:
+            return next((item for item in items if item.get("isDefault")), items[0])["id"]
+        result = self.call(f"{kind}/set", {"create": {"demo": {"name": name}}})
+        if "demo" not in result.get("created", {}):
+            raise AppError(f"Stalwart could not create a {kind}")
+        return result["created"]["demo"]["id"]
+
+
+def seed_demo_objects(jmap, kind, objects, record, counts, extra=None):
+    created = record.setdefault(kind, {})
+    missing = jmap.missing(kind, created)
+    for key, value in objects.items():
+        if key in created and key not in missing:
+            counts["present"] += 1
+            continue
+        result = jmap.call(f"{kind}/set", {"create": {key: value}, **(extra or {})})
+        if key in result.get("created", {}):
+            created[key] = result["created"][key]["id"]
+            counts["created"] += 1
+        else:
+            created.pop(key, None)
+            counts["failed"] += 1
+            log(f"demo: {kind} {key} was rejected: {result.get('notCreated', {}).get(key)}")
+
+
+def seed_demo_mail(story, owner, references, zone, host):
+    location = paths("mail")
+    if (not load_json(record_path("mail"), {}).get("published")
+            or not (location["state"] / "configured").exists()):
+        log("demo: Mail is not installed; skipped mail, calendar, tasks and contacts.")
+        return 0
+    owner_address = f"{mailbox_username(owner, host)}@{host}"
+    record_file = location["state"] / "demo-seed.json"
+    record = load_json(record_file, {})
+    counts = {"created": 0, "present": 0, "failed": 0}
+    contacts = {contact["key"]: contact for contact in story["contacts"]}
+    log("demo: Stalwart restarts twice to open and close a one-time admin session.")
+    with stalwart_recovery_window() as password:
+        jmap = DemoJmap(owner_address, password)
+        try:
+            mailboxes = jmap.call("Mailbox/get", {"ids": None, "properties": ["id", "role"]})["list"]
+            roles = {item.get("role"): item["id"] for item in mailboxes}
+            if "inbox" not in roles or "sent" not in roles:
+                raise AppError("the owner's Inbox or Sent mailbox was not found")
+            emails = record.setdefault("Email", {})
+            missing = jmap.missing("Email", emails)
+            for message in story["messages"]:
+                key = message["key"]
+                if key in emails and key not in missing:
+                    counts["present"] += 1
+                    continue
+                content, sent = demo_email(message, contacts, owner_address, owner, references, zone, story)
+                flags = message.get("flags", "").split()
+                if message["from"] == "owner":
+                    flags.append("seen")
+                keywords = {MAIL_KEYWORDS[flag]: True for flag in flags}
+                mailbox = roles["sent"] if message["from"] == "owner" else roles["inbox"]
+                result = jmap.call("Email/import", {"emails": {key: {
+                    "blobId": jmap.upload(content, "message/rfc822"), "mailboxIds": {mailbox: True},
+                    "keywords": keywords,
+                    "receivedAt": sent.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                }}})
+                failure = result.get("notCreated", {}).get(key, {})
+                if key in result.get("created", {}) or failure.get("existingId"):
+                    emails[key] = result.get("created", {}).get(key, {}).get("id") or failure["existingId"]
+                    counts["created"] += 1
+                else:
+                    emails.pop(key, None)
+                    counts["failed"] += 1
+                    log(f"demo: message {key} was rejected: {failure}")
+
+            if "urn:ietf:params:jmap:calendars" not in jmap.using:
+                raise AppError("Stalwart does not offer JMAP calendars; events and tasks were skipped")
+            calendar_id = jmap.container("Calendar", "Calendar")
+            zone_name = story["time_zone"]
+            events, tasks = {}, {}
+            for event in story["events"]:
+                start = demo_moment(event["day"], event["time"], references, zone)
+                value = {
+                    "@type": "Event", "uid": f"{event['key']}.demo@neteenergy.example",
+                    "calendarIds": {calendar_id: True}, "title": event["title"],
+                    "description": event.get("description", ""),
+                    "start": start.strftime("%Y-%m-%dT%H:%M:%S"), "timeZone": zone_name,
+                    "duration": event["duration"], "showWithoutTime": False,
+                    "locations": {"1": {"@type": "Location", "name": event["location"]}},
+                }
+                if "every_weeks" in event:
+                    value["recurrenceRules"] = [{"@type": "RecurrenceRule", "frequency": "weekly",
+                                                 "interval": event["every_weeks"], "count": event["count"]}]
+                events[event["key"]] = value
+            for task in story["tasks"]:
+                due = demo_moment(task["due"], "17:00", references, zone)
+                tasks["task-" + task["key"]] = {
+                    "@type": "Task", "uid": f"task-{task['key']}.demo@neteenergy.example",
+                    "calendarIds": {calendar_id: True}, "title": task["title"],
+                    "description": task.get("description", ""),
+                    "due": due.strftime("%Y-%m-%dT%H:%M:%S"), "timeZone": zone_name,
+                    "showWithoutTime": False, "progress": task["progress"], "priority": task["priority"],
+                }
+            seed_demo_objects(jmap, "CalendarEvent", {**events, **tasks}, record, counts,
+                              {"sendSchedulingMessages": False})
+
+            if "urn:ietf:params:jmap:contacts" not in jmap.using:
+                raise AppError("Stalwart does not offer JMAP contacts; contacts were skipped")
+            book = jmap.container("AddressBook", "Contacts")
+            cards = {}
+            for contact in story["contacts"]:
+                card = {
+                    "@type": "Card", "version": "1.0", "uid": f"{contact['key']}.demo@neteenergy.example",
+                    "addressBookIds": {book: True},
+                    "name": {"components": [{"kind": "given", "value": contact["given"]},
+                                            {"kind": "surname", "value": contact["surname"]}],
+                             "full": f"{contact['given']} {contact['surname']}"},
+                    "emails": {"1": {"address": contact["email"]}},
+                    "organizations": {"1": {"name": contact["organisation"]}},
+                    "titles": {"1": {"name": contact["title"]}},
+                }
+                if "phone" in contact:
+                    card["phones"] = {"1": {"number": contact["phone"]}}
+                cards[contact["key"]] = card
+            seed_demo_objects(jmap, "ContactCard", cards, record, counts)
+        finally:
+            write_file(record_file, json.dumps(record, indent=2, sort_keys=True) + "\n")
+    log(f"demo: mail, calendar, tasks and contacts: {counts['created']} created, "
+        f"{counts['present']} already present, {counts['failed']} failed.")
+    if story["tasks"]:
+        log("demo: tasks appear in Bulwark after enabling Settings > Calendar > Enable tasks.")
+    return counts["failed"]
+
+
+def seed_demo():
+    """Add the demo story to the owner's files and, when Mail is installed, to their mailbox."""
+    verify_disks()
+    story = demo_pack()
+    try:
+        zone = zoneinfo.ZoneInfo(story["time_zone"])
+    except zoneinfo.ZoneInfoNotFoundError:
+        raise AppError(f"time zone data for {story['time_zone']} is missing") from None
+    owner = load_json(OWNER, {})
+    manifest = load_json(demo_manifest_path()) or {}
+    manifest.setdefault("anchor", datetime.datetime.now(zone).date().isoformat())
+    manifest.setdefault("files", {})
+    demo_manifest_path().parent.mkdir(mode=0o700, exist_ok=True)
+    references = demo_references(datetime.date.fromisoformat(manifest["anchor"]))
+    log(f"demo: story dates are relative to {manifest['anchor']}.")
+    seed_demo_files(story, owner, references, zone, manifest)
+    failed = seed_demo_mail(story, owner, references, zone, hostname())
+    if record_path("immich").exists():
+        log("demo: photos are in files/Pictures/Demo; Immich adds them at its nightly library scan, "
+            "or straight away with Administration > External Libraries > Scan.")
+    return failed
+
+
 # Development reset: destructive on purpose, for prototyping apps on disposable pilot Havens.
 
 
@@ -1276,23 +1910,33 @@ def wipe(app):
 
 
 def replace_code(source):
-    """Replace haven-app.py, bootstrap.py and app recipes; foundation scripts are not changed."""
+    """Replace haven-app.py, bootstrap.py, app recipes and the demo pack; foundation scripts are
+    not changed."""
     staged_apps, old_apps = SCRIPTS / ".apps.new", SCRIPTS / ".apps.old"
+    staged_demo, old_demo = SCRIPTS / ".demo.new", SCRIPTS / ".demo.old"
     staged_script = SCRIPTS / ".haven-app.py.new"
     staged_bootstrap = SCRIPTS / ".bootstrap.py.new"
-    for path in (staged_apps, old_apps):
+    for path in (staged_apps, old_apps, staged_demo, old_demo):
         if path.exists():
             shutil.rmtree(path)
     shutil.copytree(source / "apps", staged_apps)
+    if (source / "demo").is_dir():
+        shutil.copytree(source / "demo", staged_demo)
     shutil.copyfile(source / "haven-app.py", staged_script)
     shutil.copyfile(source / "bootstrap.py", staged_bootstrap)
     staged_script.chmod(0o755)
     staged_bootstrap.chmod(0o644)
     RECIPES.rename(old_apps)
     staged_apps.rename(RECIPES)
+    if (SCRIPTS / "demo").exists():
+        (SCRIPTS / "demo").rename(old_demo)
+    if staged_demo.exists():
+        staged_demo.rename(SCRIPTS / "demo")
     os.replace(staged_script, SCRIPTS / "haven-app.py")
     os.replace(staged_bootstrap, SCRIPTS / "bootstrap.py")
     shutil.rmtree(old_apps)
+    if old_demo.exists():
+        shutil.rmtree(old_demo)
 
 
 def dev_reset():
@@ -1326,6 +1970,7 @@ def dev_reset():
                            + "; ".join(failed))
         for app in APPS:
             wipe(app)
+        remove_demo_files()
         replace_code(source)
     log(f"development reset: installed haven-app and app recipes from {tag}; installing all apps.")
 
@@ -1381,6 +2026,8 @@ def main(argv=None):
         commands.add_parser(name)
     commands.add_parser("dev-reset", help="development only: delete all app data and reinstall "
                                           "apps from the newest guest release")
+    commands.add_parser("seed-demo", help="add the fictional demo story to the owner's files and, "
+                                          "when Mail is installed, mailbox, calendar and contacts")
     args = parser.parse_args(argv)
     LOCK.parent.mkdir(parents=True, exist_ok=True)
     with LOCK.open("w") as lock:
@@ -1396,6 +2043,8 @@ def main(argv=None):
             require_ready()
             if args.command == "install-all":
                 return 1 if install_all() else 0
+            if args.command == "seed-demo":
+                return 1 if seed_demo() else 0
             if args.command == "dev-reset":
                 dev_reset()
             elif args.command == "install":

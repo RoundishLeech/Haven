@@ -1,0 +1,32 @@
+# Board meeting minutes
+Nete Energy Co-op cv. Board meeting held at the co-op office, {date:today-4}, 19:00 to 21:15.
+
+Present: Lotte Peeters (chair), Sofie Janssens, Wim Hendrickx, Leen Smets, An Jacobs. In attendance: {owner_name} (general manager).
+Apologies: Dirk Van Looy.
+
+## 1. Minutes of the previous meeting
+Approved without changes.
+
+## 2. Operations update
+The general manager reported Q4 production of 1,412 MWh, 6% below forecast, mainly because of the gearbox repair at turbine 2. The warranty claim has been accepted by the manufacturer. Fourteen new member applications were received.
+Decision: the board approves all fourteen applications.
+
+## 3. Sports hall solar project
+Kempen Solar has submitted a proposal for 126 kWp. The structural survey is positive. The municipality offers a 20-year roof lease at a symbolic fee.
+Decision: the board supports the project in principle and asks the general manager to prepare a financing plan with a share offer to present at the AGM.
+
+## 4. Energy-sharing pilot
+The municipality has proposed a pilot with about 30 households in Ezaart. The board welcomes the initiative; the general manager will report after the meeting of {date:today+3}.
+
+## 5. AGM preparation
+The board agrees the draft agenda. The dividend proposal will be finalised at the pre-AGM meeting on {date:agm-14}.
+
+## 6. Repair Café
+The Repair Café continues to attract new members to the co-op. Volunteer liability insurance is being renewed.
+
+## Actions
+- {owner_first}: financing plan and share offer for the sports hall. Before the AGM.
+- {owner_first}: sign the insurance renewal.
+- Sofie: final accounts and dividend proposal. Before {date:agm-14}.
+- Lotte: AGM notice and proxy form. Within one week.
+- Ines: update the share register with the new members.

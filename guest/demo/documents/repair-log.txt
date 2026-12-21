@@ -1,0 +1,39 @@
+Repair log - Repair Café session {date:repair-28}
+=====================================================
+
+#   Item                          Table        Result          Notes
+--  ----------------------------  -----------  --------------  ------------------------------
+1   Table lamp                    Electrical   Fixed           New switch
+2   Toaster                       Electrical   Fixed           Cleaned contacts, crumbs
+3   Radio (1970s)                 Electrical   Fixed           Replaced dial cord
+4   Vacuum cleaner                Electrical   Needs part      Motor brushes ordered
+5   Winter coat                   Sewing       Fixed           New zip
+6   Wedding dress                 Sewing       Fixed           Taken in at the waist
+7   Children's bicycle            Bicycles     Fixed           Brake cables
+8   City bicycle                  Bicycles     Fixed           Puncture, chain adjusted
+9   Racing bicycle                Bicycles     Needs part      Rear derailleur
+10  Kitchen knives (4)            Sharpening   Fixed
+11  Coffee machine                Electrical   Beyond repair   Cracked boiler
+12  Laptop charger                Electrical   Fixed           Cable strain relief
+13  Jeans                         Sewing       Fixed           Knee patches
+14  Garden shears                 Sharpening   Fixed
+15  Wooden chair                  Woodwork     Fixed           Reglued joints
+16  Electric kettle               Electrical   Fixed           Thermostat contact
+17  Headphones                    Electrical   Fixed           Resoldered jack
+18  Curtains                      Sewing       Fixed           Hems
+19  Hair dryer                    Electrical   Beyond repair   Melted element
+20  Bicycle light                 Bicycles     Fixed           Wiring
+21  Food processor                Electrical   Needs part      Drive coupling
+22  Backpack                      Sewing       Fixed           Strap reattached
+23  Desk fan                      Electrical   Fixed           Bearing cleaned and oiled
+24  Children's bicycle            Bicycles     Fixed           Saddle and pedals
+25  Toy robot                     Electrical   Fixed           Battery contacts
+26  Printer                       Electrical   Beyond repair   Board failure
+27  Leather bag                   Sewing       Needs part      Buckle
+28  Mixer                         Electrical   Fixed           Cable replaced
+29  Garden chair                  Woodwork     Fixed
+30  DVD player                    Electrical   Beyond repair   Laser unit
+31  Electric toothbrush           Electrical   Needs part      Battery
+
+Totals: 31 items. 22 fixed, 5 need a part, 4 beyond repair.
+Estimated waste avoided: 96 kg.

@@ -1,0 +1,23 @@
+Repair Café volunteer rota - {date:repair}
+==================================================
+
+Coordinator on duty: Jonas Wouters
+
+Table                  Morning (10:00-13:00)      Afternoon (13:00-16:00)
+---------------------  -------------------------  -------------------------
+Welcome desk           Ines, Hilde                Ines, Bart
+Electrical 1           Pieter, Luc                Pieter, Luc
+Electrical 2           Ward, Nadia                Ward, Nadia
+Sewing and textiles    Anke, Rita                 Anke, Rita
+Bicycles               Jef, Sam (new)             Jef, Yasmine (new)
+Sharpening/woodwork    Marc                       Marc
+Coffee corner          Greet                      Hilde
+Co-op stand            {owner_first} (both shifts)
+
+Setup evening: {date:repair-1}, 19:00 - Jonas, Pieter, {owner_first}
+Tidy-up after closing: everyone, please!
+
+Notes
+- Sam and Yasmine shadow Jef; they do not take items on their own yet.
+- Kempen Post reporter visits at 11:00 (interview with {owner_first}).
+- Bring the spare extension cords for the sewing table.

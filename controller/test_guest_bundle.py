@@ -218,6 +218,22 @@ class ReleaseTests(unittest.TestCase):
             self.assertFalse((root / "dist" / "haven-guest.tar.gz.sha256").exists())
 
 
+    def test_packaging_allows_crlf_bytes_only_in_demo_photos(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "--quiet", str(root)], check=True)
+            (root / "guest/demo/photos").mkdir(parents=True)
+            (root / "guest/demo/photos/a.jpg").write_bytes(b"\xff\xd8\r\n\xff\xd9")
+            subprocess.run(["git", "-C", str(root), "-c", "core.autocrlf=false", "add", "guest"], check=True)
+            with patch.object(release, "ROOT", root):
+                release.build(root / "dist")
+            (root / "guest/demo/photos/manifest.json").write_bytes(b"{}\r\n")
+            subprocess.run(["git", "-C", str(root), "-c", "core.autocrlf=false", "add", "guest"], check=True)
+            with patch.object(release, "ROOT", root), \
+                    self.assertRaisesRegex(RuntimeError, "CRLF.*manifest.json"):
+                release.build(root / "dist")
+
+
 class PublishReleaseTests(unittest.TestCase):
     def test_next_tag_increments_highest_pilot_numerically(self):
         tags = ["guest-v0.1.0-pilot.9", "guest-v0.1.0-pilot.10", "guest-v0.1.0-pilot.2", "guest-vX-test"]

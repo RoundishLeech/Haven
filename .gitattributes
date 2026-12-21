@@ -1,2 +1,4 @@
 # Guest files run on Linux; Windows line endings break shebangs such as haven-app's.
 guest/** text eol=lf
+# Demo photos are binary JPEGs (tools/build-release.py exempts them from the CRLF check).
+guest/demo/photos/*.jpg binary

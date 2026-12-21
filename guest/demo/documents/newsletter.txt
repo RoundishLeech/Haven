@@ -1,0 +1,31 @@
+Nete Energy Co-op newsletter - draft
+====================================
+
+In this issue
+- Annual general meeting on {date:agm}
+- A new project: solar on the sports hall
+- Repair Café: 31 items in one day
+- Welcome to our new members
+- Manager's column (to follow)
+
+Annual general meeting
+Join us on {date:agm} at 19:30 in 't Getouw. On the agenda: the annual
+accounts, the dividend, the election of two directors and the sports hall
+project. Can't come? Give a proxy to another member.
+
+Solar on the sports hall
+The municipality has offered us the roof of the sports hall for a community
+solar installation of about 126 kWp. Members will be able to invest through
+a new share offer, which we will present at the AGM.
+
+Repair Café
+At the last session our volunteers repaired 22 of the 31 items brought in,
+from a 1970s radio to a wedding dress. The next Repair Café is on
+{date:repair}, from 10:00 to 16:00 in our workshop. Volunteers are always
+welcome, especially for the bicycle table.
+
+Welcome
+This month fourteen new members joined the co-op. Welcome!
+
+Manager's column
+[{owner_first}: about 250 words, please.]
