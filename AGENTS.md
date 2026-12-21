@@ -8,3 +8,13 @@
 - Track outstanding work and decisions in GitHub Issues, using sub-issues under the appropriate epic or feature. Check for an existing issue before creating one; update it when appropriate.
 - Once a decision is confirmed, update the relevant documentation to describe the decision and its actual implementation status. Keep issue tracking separate from reference documentation.
 - If an issue cannot be created or updated, report the blocker rather than placing unresolved material in repository documentation or presenting it as confirmed.
+
+## Workflow
+
+- Every change starts from a GitHub issue and lands through a pull request that is squash-merged to `main`. Do not commit directly to `main`.
+- Work in a separate Git worktree and branch per change, for example `git worktree add ../Haven.worktrees/<topic> -b copilot/<topic> origin/main`. Keep the primary checkout on a clean, up-to-date `main`, and leave other people's uncommitted work untouched.
+- Ask the owner to confirm design choices that affect behaviour, security or scope before implementing them, and record the decisions in the issue.
+- Before opening a pull request, run the unit tests from `controller/` as a normal user with `python3 -m unittest`; all must pass. Tests must not need root or write outside temporary directories.
+- Publish guest releases only from a clean, up-to-date `main` with `tools/publish-release.py`.
+- Close a feature issue only after it has been verified on a live pilot Haven. Until then, documentation must state that the behaviour has not been verified on a live system.
+- Follow the skills in `.github/skills/`: `haven-feature` for any change, `haven-app` when adding or changing an optional app, and `haven-release` for publishing and live verification.
