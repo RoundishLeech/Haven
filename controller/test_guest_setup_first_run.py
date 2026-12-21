@@ -162,10 +162,12 @@ class FirstRunSetupTests(unittest.TestCase):
             root = Path(directory)
             (root / "os-state").mkdir()
             (root / "systemd").mkdir()
+            (root / "sbin").mkdir()
             with patch.object(setup, "BASE", root / "bootstrap"), \
                     patch.object(setup, "STATE", root / "os-state"), \
                     patch.object(setup, "SYSTEMD", root / "systemd"), \
                     patch.object(setup, "SCRIPTS", root / "scripts"), \
+                    patch.object(setup, "HAVEN_APP_LINK", root / "sbin/haven-app"), \
                     patch.object(setup, "verify_disks"), patch.object(setup, "install_packages"), \
                     patch.object(setup, "prepare_app_storage") as prepare_storage, \
                     patch.object(setup, "wait_for_clock"), \
@@ -191,6 +193,7 @@ class FirstRunSetupTests(unittest.TestCase):
             self.assertNotIn("webroot", " ".join(args))
             self.assertTrue((root / "os-state/first-run-configured").is_file())
             self.assertTrue((root / "systemd/haven-pilot.service").is_file())
+            self.assertEqual((root / "sbin/haven-app").readlink(), root / "scripts/haven-app.py")
             self.assertTrue(any("haven-pilot.service" in call.args for call in run.call_args_list))
             self.assertEqual((root / "bootstrap/secrets/authentik.env").stat().st_mode & 0o077, 0)
             self.assertTrue((root / "bootstrap/secrets/first-run/token").is_file())
