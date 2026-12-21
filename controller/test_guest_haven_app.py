@@ -319,9 +319,11 @@ class HavenAppTests(unittest.TestCase):
         data = haven_app.recipe("vaultwarden")
         (self.root / "sacred/config/vaultwarden").mkdir(parents=True)
         responses = [
-            {"pk": 10}, {}, None, {"pk": "email-map"},
+            {"pk": 10}, {}, None,
+            {"results": [{"managed": "goauthentik.io/providers/oauth2/scope-openid", "pk": "openid"}]},
+            {"results": [{"name": haven_app.EMAIL_SCOPE_MAPPING, "pk": "email-map"}]},
             *({"results": [{"managed": f"goauthentik.io/providers/oauth2/scope-{scope}", "pk": scope}]}
-              for scope in ("openid", "profile", "offline_access")),
+              for scope in ("profile", "offline_access")),
             {"results": [{"name": "authentik Self-signed Certificate", "pk": "key-id"}]},
             {"pk": 20}, {},
         ]
@@ -332,10 +334,8 @@ class HavenAppTests(unittest.TestCase):
             haven_app.provision_authentik(
                 "vaultwarden", data, "test.hvn.nz", record,
                 {"oidc_client_id": "vw-client", "oidc_client_secret": "vw-secret"})
-        mapping = next(call.args[2] for call in authentik.call_args_list
-                       if call.args[:2] == ("POST", "/api/v3/propertymappings/provider/scope/"))
-        self.assertEqual(mapping["scope_name"], "email")
-        self.assertNotIn("email_verified", mapping["expression"])
+        self.assertFalse(any(call.args[0] != "GET" and "/propertymappings/" in call.args[1]
+                             for call in authentik.call_args_list))
         oidc = next(call.args[2] for call in authentik.call_args_list
                     if call.args[:2] == ("POST", "/api/v3/providers/oauth2/"))
         self.assertEqual(oidc["client_type"], "confidential")
@@ -345,12 +345,9 @@ class HavenAppTests(unittest.TestCase):
         self.assertEqual(oidc["property_mappings"], ["openid", "email-map", "profile", "offline_access"])
         self.assertEqual([item["url"] for item in oidc["redirect_uris"]],
                          ["https://vaultwarden.test.hvn.nz/identity/connect/oidc-signin"])
-        self.assertEqual(record["email_scope_mapping"], "email-map")
         with patch.object(haven_app, "authentik") as authentik:
             haven_app.deprovision_authentik("vaultwarden", record)
-        authentik.assert_any_call("DELETE", "/api/v3/propertymappings/provider/scope/email-map/",
-                                  missing_ok=True)
-        self.assertNotIn("email_scope_mapping", record)
+        self.assertFalse(any("/propertymappings/" in call.args[1] for call in authentik.call_args_list))
 
     def test_mailbox_username_maps_only_to_this_haven_domain(self):
         self.assertEqual(haven_app.mailbox_username({"authentik_username": "Test-Owner"}, "test.hvn.nz"),

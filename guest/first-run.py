@@ -25,6 +25,9 @@ MAX_ATTEMPTS = 5
 BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
 BOOTSTRAP_TOKEN = Path("/run/haven-bootstrap/token")
 APP_ADMIN_TOKEN = Path("/sacred/secrets/haven-app-admin-token")
+# Authentik's managed email mapping sends email_verified=false, which some apps reject.
+# Created here so haven-app's token never needs to create expression-bearing mappings.
+EMAIL_SCOPE_MAPPING = "Haven email without verification status"
 HOMEPAGE_FLOWS = ("default-provider-authorization-implicit-consent",
                   "default-provider-invalidation-flow")
 
@@ -152,9 +155,17 @@ def provision_owner(fields, username, password, token_path=BOOTSTRAP_TOKEN):
             or not owner["is_superuser"] or owner["password_device"] is None):
         raise RuntimeError("Authentik owner verification failed")
     provision_homepage(token)
+    provision_email_scope_mapping(token)
     provision_app_admin(token)
     authentik_request("DELETE", "/api/v3/core/tokens/authentik-bootstrap-token/", token)
     token_path.unlink()
+
+
+def provision_email_scope_mapping(token):
+    authentik_request("POST", "/api/v3/propertymappings/provider/scope/", token, {
+        "name": EMAIL_SCOPE_MAPPING, "scope_name": "email",
+        "expression": 'return {"email": request.user.email}', "description": "Email address",
+    })
 
 
 def provision_app_admin(token, token_path=APP_ADMIN_TOKEN):
@@ -189,9 +200,6 @@ def provision_app_admin(token, token_path=APP_ADMIN_TOKEN):
                               "authentik_providers_oauth2.change_oauth2provider",
                               "authentik_providers_oauth2.delete_oauth2provider",
                               "authentik_providers_oauth2.view_scopemapping",
-                              # Apps with email_verified_claim false get their own email mapping.
-                              "authentik_providers_oauth2.add_scopemapping",
-                              "authentik_providers_oauth2.delete_scopemapping",
                               # Lists keypair metadata to pick a public client's signing key;
                               # certificate and key contents need separate permissions.
                               "authentik_crypto.view_certificatekeypair",
