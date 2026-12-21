@@ -49,6 +49,10 @@ class InstallerTests(unittest.TestCase):
         ready = patch.object(web.app, "require_ready")
         ready.start()
         self.addCleanup(ready.stop)
+        # Job files are written root-owned; tests do not run as root.
+        chown = patch.object(web.app.os, "fchown")
+        chown.start()
+        self.addCleanup(chown.stop)
         self.installer = web.Installer(self.root / "jobs")
         self.server = web.Server(str(self.root / "http.sock"), web.Handler)
         self.server.hostname = "test.hvn.nz"
