@@ -30,6 +30,7 @@ Check the result:
 
 - Changes limited to `haven-app.py` and `guest/apps/`: run `sudo haven-app dev-reset` (or **Development reset** on `/install/`) on a disposable pilot; it installs the newest `guest-v*` release.
 - Changes to foundation scripts need a fresh pilot VM created with the new bundle.
+- Before connecting to a pilot over SSH, the owner must verify its host key and load the SSH key, as described under "SSH to Havens" in `AGENTS.md`. If SSH reports an unknown or changed host key, or no key is loaded, stop and ask the owner.
 - Run the live checks listed in the issue, recording the release tag, provider and date with each result.
 - If a check fails, open a fix through the `haven-feature` process; do not edit the release.
 
