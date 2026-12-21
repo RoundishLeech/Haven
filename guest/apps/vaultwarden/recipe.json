@@ -1,0 +1,18 @@
+{
+  "title": "Vaultwarden",
+  "description": "Passwords and passkeys",
+  "icon": "vaultwarden.png",
+  "upstream": {"container": "haven-app-vaultwarden", "port": 8080, "health": "/alive"},
+  "auth": "forward",
+  "direct_paths": ["/api", "/identity", "/notifications", "/events", "/attachments"],
+  "blocked_paths": ["/admin", "/icons"],
+  "oidc": {
+    "client_type": "confidential",
+    "signing": "asymmetric",
+    "extra_scopes": ["offline_access"],
+    "email_verified_claim": false,
+    "redirect_uris": [{"host": "vaultwarden", "path": "/identity/connect/oidc-signin"}]
+  },
+  "client_max_body_size": "525m",
+  "state_dirs": []
+}
