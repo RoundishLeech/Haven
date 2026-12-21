@@ -1,0 +1,32 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      # Debian 13 guests run Python 3.13.
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Unit tests as a normal user
+        working-directory: controller
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -m unittest
+      - name: Tests leave the repository unchanged
+        run: |
+          changes="$(git status --porcelain --untracked-files=all)"
+          if [ -n "$changes" ]; then
+            echo "Tests changed the repository:"
+            echo "$changes"
+            exit 1
+          fi

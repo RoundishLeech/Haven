@@ -1,0 +1,64 @@
+---
+name: haven-feature
+description: End-to-end process for any Haven change, from GitHub issue through design decisions, worktree, implementation, tests, docs, pull request, release and live verification. Use when starting, continuing or finishing a feature, fix or hardening change in the Haven repository.
+---
+
+# Haven feature process
+
+Follow these steps in order. Do not skip a step; if one cannot be completed, stop and report the blocker.
+
+## 1. Issue
+
+- Find the existing issue (`gh issue list --search ...`) or create one as a sub-issue under the right epic or feature.
+- The issue holds the scope, open questions, decisions and outstanding work. Repository docs do not.
+
+## 2. Decisions
+
+- List the choices that affect behaviour, security, data retention or scope. Research upstream sources (release notes, source code) rather than guessing.
+- Ask the owner to confirm each choice, then record the decisions in an issue comment before implementing.
+
+## 3. Environment and worktree
+
+- Check `gh auth status`, `git config user.name` and `git config user.email`. If pushes fail with a password prompt, run `gh auth setup-git`.
+- Create a worktree from the latest `main`; never work in a checkout that has someone else's uncommitted changes:
+
+  ```sh
+  git fetch origin
+  git worktree add ../Haven.worktrees/<topic> -b copilot/<topic> origin/main
+  ```
+
+## 4. Implement
+
+- Follow existing patterns; read the nearest similar feature first.
+- Guest code (`guest/`) uses the Python standard library only and LF line endings. Container images are pinned by digest.
+- For optional apps, also follow the `haven-app` skill.
+- Changes to foundation scripts (`guest/bootstrap.py`, `guest/setup-*.py`, `guest/init-storage.py`, `guest/first-run.py`, `guest/haven-install.py`) are not applied by `haven-app dev-reset`; live verification needs a fresh pilot VM.
+- For security or hardening changes, note what is protected, the failure mode (fail closed or open), how to disable or roll back, and any new outbound network access. Request a security review of the diff.
+
+## 5. Test
+
+- Add a few focused unit tests in the existing `controller/test_*.py` files for behaviour the change introduces or fixes.
+- Tests patch system paths (`patch.object(module, "CONSTANT", tmp_path)`), ownership changes and subprocess calls. They must not need root or write outside temporary directories.
+- Run the whole suite from `controller/` as a normal user: `python3 -m unittest`. All tests must pass; container integration tests run only with `HAVEN_CONTAINER_TESTS=1`.
+
+## 6. Documentation
+
+- Update `docs/architecture.md`, `controller/README.md` and `README.md` only with implemented behaviour and confirmed decisions, per `AGENTS.md`.
+- State that the behaviour has not yet been verified on a live Haven until step 9 is done.
+
+## 7. Pull request
+
+- Commit with the `Co-authored-by` trailer when an agent made the change. Push the branch and open a PR using the template, referencing the issue (`Refs #N`).
+- Wait for the `Tests` check to pass, then squash-merge and delete the branch.
+- Remove the worktree: `git worktree remove ../Haven.worktrees/<topic>`.
+- Update the primary checkout: `git switch main && git pull --ff-only`.
+
+## 8. Release
+
+- If `guest/` or `tools/` changed, publish a guest release with the `haven-release` skill.
+
+## 9. Live verification and close
+
+- Verify on a live pilot Haven as described in the `haven-release` skill, and record the results in the issue.
+- Update documentation to remove the "not yet verified" wording for what was verified, through another pull request.
+- Close the issue only when verification is complete. Create sub-issues for anything left over.
