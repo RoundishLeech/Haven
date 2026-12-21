@@ -17,7 +17,7 @@ from pathlib import Path
 import vultr
 from azure_dns import TTL as DNS_TTL, AzureDNS, AzureError
 from common import (ControllerError, NoRedirect, dns_label, exact_fields, first_boot_user_data,
-                    http_error, pilot_hostname, positive_integer, validate_common)
+                    http_error, pilot_hostname, positive_integer, resolve_bundle, validate_common)
 
 
 def validate_request(value):
@@ -506,6 +506,8 @@ def main(argv=None):
     parser.add_argument("--server-id", help="exact Voyager server ID or Vultr instance ID to delete")
     parser.add_argument("--env-file", type=Path, help="read provider and Azure credentials from a local env file")
     parser.add_argument("--hostname", help="Haven label or FQDN for create, status or delete")
+    parser.add_argument("--guest-release", metavar="TAG",
+                        help='guest release tag, or "newest", for create; overrides the request\'s guest_bundle')
     args = parser.parse_args(argv)
     try:
         with args.request.open(encoding="utf-8") as file:
@@ -527,6 +529,8 @@ def main(argv=None):
             raise ControllerError("--env-file is not used by validate")
         if args.hostname is not None and args.command not in ("create", "status", "delete"):
             raise ControllerError("--hostname is only valid for create, status or delete")
+        if args.guest_release is not None and args.command != "create":
+            raise ControllerError("--guest-release is only valid for create")
         if args.command == "create":
             if args.env_file is None:
                 raise ControllerError("create requires --env-file with provider and Azure credentials")
@@ -541,6 +545,8 @@ def main(argv=None):
             else:
                 selected = args.hostname
             request["hostname"] = pilot_hostname(selected)
+            if args.guest_release is not None:
+                request["guest_bundle"] = {"release": args.guest_release}
         elif args.hostname is not None:
             if not isinstance(request, dict) or "hostname" not in request:
                 raise ControllerError("request must contain a hostname")
@@ -556,6 +562,11 @@ def main(argv=None):
             else:
                 server_id = positive_integer(int(args.server_id), "server ID")
         if args.command == "create":
+            if "guest_bundle" in request:
+                tag, request["guest_bundle"] = resolve_bundle(request["guest_bundle"])
+                if tag is not None:
+                    print(json.dumps({"guest_release": tag, "guest_bundle": request["guest_bundle"],
+                                      "message": "Bundle matches its release .sha256 file."}), flush=True)
             if request["provider"] == "vultr":
                 vultr.check_user_data(request)
             else:

@@ -1,8 +1,10 @@
 """Provider-neutral helpers shared by the Haven pilot controller backends."""
 
+import hashlib
 import http.client
 import json
 import re
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -13,6 +15,10 @@ class ControllerError(Exception):
 
 
 LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+GUEST_REPO = "RoundishLeech/Haven"
+GUEST_RELEASES = f"https://api.github.com/repos/{GUEST_REPO}/releases?per_page=50"
+GUEST_BUNDLE = "haven-guest.tar.gz"
+GUEST_TAG = re.compile(r"guest-v\d+\.\d+\.\d+(?:-pilot\.\d+)?")
 
 
 def positive_integer(value, name):
@@ -48,7 +54,13 @@ def validate_common(value, fields):
 
 
 def validate_bundle(bundle):
-    exact_fields(bundle, ("url", "sha256"), "guest_bundle")
+    if isinstance(bundle, dict) and set(bundle) == {"release"}:
+        release = bundle["release"]
+        if not isinstance(release, str) or (release != "newest" and not GUEST_TAG.fullmatch(release)):
+            raise ControllerError('guest_bundle.release must be "newest" or a guest-vX.Y.Z[-pilot.N] tag')
+        return
+    if not isinstance(bundle, dict) or set(bundle) != {"url", "sha256"}:
+        raise ControllerError("guest_bundle must contain exactly url and sha256, or only release")
     url = bundle["url"]
     if (not isinstance(url, str) or len(url) > 2048
             or any(ord(char) <= 32 or ord(char) >= 127 for char in url)):
@@ -68,8 +80,10 @@ def validate_bundle(bundle):
 def first_boot_user_data(request, disks=None):
     """Build non-secret cloud-init user data; ``disks`` overrides the guest disk configuration."""
     if "guest_bundle" not in request:
-        raise ControllerError("create requires guest_bundle with a release URL and SHA-256")
+        raise ControllerError("create requires guest_bundle or --guest-release")
     validate_bundle(request["guest_bundle"])
+    if "release" in request["guest_bundle"]:
+        raise ControllerError("guest_bundle.release must be resolved before create; no create request sent")
     bootstrap = Path(__file__).resolve().parent.parent / "guest" / "bootstrap.py"
     try:
         script = bootstrap.read_text(encoding="utf-8")
@@ -116,6 +130,57 @@ def pilot_hostname(value):
         hostname += ".hvn.nz"
     dns_label(hostname)
     return hostname
+
+
+class HTTPSRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).scheme != "https":
+            raise ControllerError("GitHub redirected to a non-HTTPS URL")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def github_fetch(url, limit):
+    request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json",
+                                                   "User-Agent": "haven-controller"})
+    try:
+        with urllib.request.build_opener(HTTPSRedirect()).open(request, timeout=60) as response:
+            content = response.read(limit + 1)
+    except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as error:
+        raise ControllerError(f"could not fetch {url}: {error}") from None
+    if len(content) > limit:
+        raise ControllerError(f"response from {url} exceeded the size limit")
+    return content
+
+
+def resolve_bundle(bundle):
+    """Return the release tag (or None) and the url/sha256 bundle, downloading and checking a release."""
+    validate_bundle(bundle)
+    if "release" not in bundle:
+        return None, bundle
+    tag = bundle["release"]
+    if tag == "newest":
+        try:
+            releases = json.loads(github_fetch(GUEST_RELEASES, 4 * 1024 * 1024))
+        except ValueError:
+            raise ControllerError("GitHub returned an invalid release list") from None
+        if not isinstance(releases, list):
+            raise ControllerError("GitHub returned an invalid release list")
+        published = [release for release in releases
+                     if isinstance(release, dict) and release.get("draft") is False
+                     and isinstance(release.get("published_at"), str)
+                     and isinstance(release.get("tag_name"), str) and GUEST_TAG.fullmatch(release["tag_name"])]
+        if not published:
+            raise ControllerError("no published guest-v* release was found")
+        tag = max(published, key=lambda release: release["published_at"])["tag_name"]
+    url = f"https://github.com/{GUEST_REPO}/releases/download/{tag}/{GUEST_BUNDLE}"
+    checksum = re.fullmatch(rf"([0-9a-f]{{64}})  {re.escape(GUEST_BUNDLE)}\n?",
+                            github_fetch(url + ".sha256", 1024).decode("ascii", "replace"))
+    if not checksum:
+        raise ControllerError(f"release {tag} has an invalid .sha256 file")
+    digest = hashlib.sha256(github_fetch(url, 64 * 1024 * 1024)).hexdigest()
+    if digest != checksum.group(1):
+        raise ControllerError(f"release {tag} bundle does not match its .sha256 file")
+    return tag, {"url": url, "sha256": digest}
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
