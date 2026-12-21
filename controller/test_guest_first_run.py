@@ -192,13 +192,25 @@ class FirstRunTests(unittest.TestCase):
         ]
         with patch.object(first_run, "authentik_request", side_effect=results) as request, \
                 patch.object(first_run, "provision_homepage") as homepage, \
+                patch.object(first_run, "provision_email_scope_mapping") as email_mapping, \
                 patch.object(first_run, "provision_app_admin") as app_admin:
             first_run.provision_owner(FIELDS, USERNAME, PASSWORD, token)
         homepage.assert_called_once_with("test-token")
+        email_mapping.assert_called_once_with("test-token")
         app_admin.assert_called_once_with("test-token")
         self.assertFalse(token.exists())
         self.assertEqual(request.call_args_list[-1].args[:2],
                          ("DELETE", "/api/v3/core/tokens/authentik-bootstrap-token/"))
+
+    def test_email_scope_mapping_omits_email_verified(self):
+        with patch.object(first_run, "authentik_request") as request:
+            first_run.provision_email_scope_mapping("bootstrap-token")
+        method, path, token, mapping = request.call_args.args
+        self.assertEqual((method, path, token),
+                         ("POST", "/api/v3/propertymappings/provider/scope/", "bootstrap-token"))
+        self.assertEqual(mapping["name"], first_run.EMAIL_SCOPE_MAPPING)
+        self.assertEqual(mapping["scope_name"], "email")
+        self.assertNotIn("email_verified", mapping["expression"])
 
     def test_app_admin_is_a_limited_service_account_with_root_only_api_token(self):
         responses = [
@@ -219,6 +231,9 @@ class FirstRunTests(unittest.TestCase):
         self.assertIn("authentik_providers_proxy.add_proxyprovider", global_permissions)
         self.assertIn("authentik_outposts.change_outpost", global_permissions)
         self.assertIn("authentik_crypto.view_certificatekeypair", global_permissions)
+        # Scope mapping expressions run as Python inside Authentik; the token may only view them.
+        self.assertEqual([permission for permission in global_permissions if "scopemapping" in permission],
+                         ["authentik_providers_oauth2.view_scopemapping"])
         self.assertFalse(any(permission.startswith("authentik_crypto.view_certificatekeypair_")
                              for permission in global_permissions))
         self.assertFalse(any("model" in call.args[3] for call in request.call_args_list

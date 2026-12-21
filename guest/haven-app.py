@@ -40,6 +40,8 @@ APPS = ("filestash", "immich", "mail", "hermes", "openwebui", "vscode", "vaultwa
 APP_DEPENDENCIES = {"openwebui": ("hermes",)}
 FLOWS = ("default-provider-authorization-implicit-consent", "default-provider-invalidation-flow")
 SCOPES = ("openid", "email", "profile")
+# Created by FirstRun; omits email_verified, which Authentik's managed mapping sends as false.
+EMAIL_SCOPE_MAPPING = "Haven email without verification status"
 EXTRA_SCOPES = ("offline_access",)
 HEALTH_TIMEOUT = 900
 AUTH_TIMEOUT = 180
@@ -661,21 +663,15 @@ def provision_authentik(app, data, host, record, private):
         return
     oidc = data["oidc"]
     verified_claim = oidc.get("email_verified_claim", True)
-    if not verified_claim and "email_scope_mapping" not in record:
-        # Authentik's managed mapping sends email_verified=false, which some apps reject; omit the claim.
-        mapping = authentik("POST", "/api/v3/propertymappings/provider/scope/", {
-            "name": f"Haven {data['title']} email without verification status",
-            "scope_name": "email",
-            "expression": 'return {"email": request.user.email}',
-            "description": "Email address",
-        })
-        record["email_scope_mapping"] = mapping["pk"]
-        save_record(app, record)
     if "oidc_provider" not in record:
         mappings = []
         for scope in (*SCOPES, *oidc.get("extra_scopes", [])):
             if scope == "email" and not verified_claim:
-                mappings.append(record["email_scope_mapping"])
+                result = authentik("GET", "/api/v3/propertymappings/provider/scope/?name=" +
+                                   urllib.request.quote(EMAIL_SCOPE_MAPPING, safe=""))
+                mappings.append(unique(result["results"],
+                                       lambda item: item["name"] == EMAIL_SCOPE_MAPPING,
+                                       "Haven email scope mapping")["pk"])
                 continue
             managed = f"goauthentik.io/providers/oauth2/scope-{scope}"
             result = authentik("GET", "/api/v3/propertymappings/provider/scope/?managed=" +
@@ -731,8 +727,7 @@ def deprovision_authentik(app, record):
     for key, path in (("oidc_application", "/api/v3/core/applications/{}/"),
                       ("application", "/api/v3/core/applications/{}/"),
                       ("oidc_provider", "/api/v3/providers/oauth2/{}/"),
-                      ("proxy_provider", "/api/v3/providers/proxy/{}/"),
-                      ("email_scope_mapping", "/api/v3/propertymappings/provider/scope/{}/")):
+                      ("proxy_provider", "/api/v3/providers/proxy/{}/")):
         if key in record:
             authentik("DELETE", path.format(record[key]), missing_ok=True)
             del record[key]
@@ -800,9 +795,15 @@ def check_auth(app, data, host, timeout=AUTH_TIMEOUT):
         time.sleep(3)
     else:
         raise AppError(f"{web_host} did not redirect unauthenticated requests to Authentik: {result!r}")
+    # NGINX reload returns before old workers exit; they can still answer without this route.
     for path in data.get("blocked_paths", []):
-        if not probe(host, web_host, path + "/").startswith("403"):
-            raise AppError(f"{app} path {path} is not blocked")
+        while True:
+            result = probe(host, web_host, path + "/")
+            if result.startswith("403"):
+                break
+            if result.startswith("200") or time.monotonic() >= deadline:
+                raise AppError(f"{app} path {path} is not blocked: {result!r}")
+            time.sleep(3)
 
 
 def immich_admin(private):
