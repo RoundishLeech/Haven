@@ -1,0 +1,29 @@
+# Proposal: community solar on the municipal sports hall, Mol
+Prepared by Kempen Solar for Nete Energy Co-op. Contact: Elif Yilmaz, project manager.
+
+## Site
+Roof area of about 1,100 m2, south-facing with a 10-degree pitch. Roof covering renewed four years ago. No shading from nearby buildings or trees.
+
+## Proposed installation
+288 monocrystalline panels of 440 Wp each, 126.7 kWp in total.
+Two string inverters of 50 kW and one of 20 kW.
+Ballasted mounting system; no roof penetrations.
+Monitoring through the co-op's existing platform.
+
+## Expected yield
+Estimated production in the first year: 118 MWh.
+Expected degradation: 0.4% a year.
+Estimated self-consumption by the sports hall: 60%. The rest is fed into the grid and sold through the co-op's existing supply contract.
+
+## Price
+Installation, including grid connection upgrade: EUR 162,400 excl. VAT.
+Monitoring and maintenance contract: EUR 1,900 a year.
+Optional battery scenario: to follow.
+
+## Planning
+Structural survey: completed, positive.
+Permit and grid application: 8 to 12 weeks.
+Installation: 3 weeks, planned outside the school holidays when the hall is busiest.
+
+## Next steps
+Site visit with the co-op and the municipality, followed by a final quote.

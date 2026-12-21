@@ -1,5 +1,8 @@
+import base64
+import datetime
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import tarfile
@@ -588,7 +591,8 @@ class HavenAppTests(unittest.TestCase):
         self.assertEqual((scripts / "haven-app.py").read_bytes(), (guest / "haven-app.py").read_bytes())
         self.assertEqual(sorted(path.name for path in (scripts / "apps").iterdir()), sorted(haven_app.APPS))
         self.assertEqual(sorted(path.name for path in scripts.iterdir()),
-                         ["apps", "bootstrap.py", "haven-app.py"])
+                         ["apps", "bootstrap.py", "demo", "haven-app.py"])
+        self.assertTrue((scripts / "demo/story.json").is_file())
 
     def test_dev_reset_stops_before_deleting_when_teardown_fails(self):
         scripts = self.reset_layout()
@@ -657,6 +661,236 @@ class HavenAppTests(unittest.TestCase):
         chown.assert_called_once_with(self.root / "sacred/state/new", 5000, 5000)
         self.assertTrue((self.root / "sacred/secrets/new").is_dir())
 
+    def demo_story(self):
+        self.enterContext(patch.object(haven_app, "SCRIPTS", guest))
+        return haven_app.demo_pack()
+
+    def test_demo_story_references_resolve(self):
+        story = self.demo_story()
+        anchor = datetime.date(2026, 3, 4)
+        references = haven_app.demo_references(anchor)
+        self.assertEqual(references["repair"].weekday(), 5)
+        self.assertGreaterEqual((references["repair"] - anchor).days, 8)
+        self.assertEqual(references["agm"].weekday(), 3)
+        self.assertGreaterEqual((references["agm"] - anchor).days, 22)
+        documents = {item["key"] for item in story["documents"]}
+        photos = {item["file"] for item in story["credits"]["photos"]}
+        self.assertEqual({item["file"] for item in story["photos"]}, photos)
+        self.assertEqual(photos, {path.name for path in (guest / "demo/photos").glob("*.jpg")})
+        contacts = {item["key"] for item in story["contacts"]} | {"owner"}
+        messages = {item["key"] for item in story["messages"]}
+        for message in story["messages"]:
+            self.assertLessEqual({key.strip() for key in message["to"].split(",")}, contacts)
+            self.assertIn(message["from"], contacts)
+            self.assertIn(message.get("reply", next(iter(messages))), messages)
+            haven_app.demo_day(message["day"].split()[0], references)
+            for attachment in filter(None, message.get("attach", "").replace(" ", "").split(",")):
+                kind, _, name = attachment.partition(":")
+                self.assertIn(name, documents if kind == "doc" else photos)
+        texts = [item["body"] for item in story["messages"]]
+        texts += [(guest / "demo" / item["source"]).read_text() for item in story["documents"]]
+        for text in texts:
+            self.assertNotIn("{", haven_app.demo_text(text, {"first_name": "Sam"}, references))
+
+    def test_demo_files_are_seeded_once_and_reset_keeps_owner_changes(self):
+        story = self.demo_story()
+        zone = haven_app.zoneinfo.ZoneInfo("Europe/Brussels")
+        references = haven_app.demo_references(datetime.date(2026, 3, 4))
+        files = self.root / "sacred/files"
+        (files / "Demo").mkdir(parents=True)
+        (files / "Demo/README.txt").write_text("the owner's own file")
+        (self.root / "sacred/state/demo-data").mkdir(parents=True)
+        manifest = {"anchor": "2026-03-04", "files": {}}
+        haven_app.seed_demo_files(story, {"first_name": "Sam"}, references, zone, manifest)
+        self.assertNotIn("Demo/README.txt", manifest["files"])
+        report = files / "Demo/Co-op/Q4 production report.pdf"
+        self.assertTrue(report.read_bytes().startswith(b"%PDF-1.4"))
+        self.assertTrue(report.read_bytes().endswith(b"%%EOF\n"))
+        self.assertEqual(datetime.datetime.fromtimestamp(report.stat().st_mtime, zone).date(),
+                         datetime.date(2026, 2, 14))
+        self.assertEqual(report.stat().st_mode & 0o777, 0o660)
+        self.assertEqual((files / "Demo/Co-op").stat().st_mode & 0o777, 0o770)
+        self.assertTrue((files / "Pictures/Demo/repair-cafe-busy-session.jpg").is_file())
+        before = dict(manifest["files"])
+        haven_app.seed_demo_files(story, {"first_name": "Sam"}, references, zone, manifest)
+        self.assertEqual(manifest["files"], before)
+
+        rota = files / "Demo/Repair Cafe/Volunteer rota.txt"
+        rota.write_text("edited by the owner")
+        haven_app.remove_demo_files()
+        self.assertEqual(rota.read_text(), "edited by the owner")
+        self.assertEqual((files / "Demo/README.txt").read_text(), "the owner's own file")
+        self.assertFalse((files / "Demo/Co-op").exists())
+        self.assertEqual(list((files / "Pictures").iterdir()), [])
+        self.assertFalse(haven_app.demo_manifest_path().exists())
+
+    def test_demo_files_are_not_written_through_symbolic_links(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        (self.root / "sacred/files").mkdir(parents=True)
+        (self.root / "sacred/files/Demo").symlink_to(outside)
+        manifest = {"files": {}}
+        when = datetime.datetime(2026, 3, 4, tzinfo=datetime.timezone.utc)
+        with self.assertRaisesRegex(haven_app.AppError, "could not open the folder"):
+            haven_app.place_demo_file("Demo/Co-op/report.txt", b"demo", when, manifest)
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertEqual(manifest["files"], {})
+
+    def test_pdf_escapes_text_and_uses_windows_1252(self):
+        document = haven_app.pdf_document("# Café (draft)\nPath C:\\temp and 50% off €5")
+        self.assertIn(b"(Caf\xe9 \\(draft\\)) Tj", document)
+        self.assertIn(b"C:\\\\temp and 50% off \x805", document)
+        self.assertIn(b"/Title (Caf\xe9 \\(draft\\))", document)
+        xref = int(document.rsplit(b"startxref\n", 1)[1].split()[0])
+        self.assertTrue(document[xref:].startswith(b"xref\n"))
+
+    def fake_stalwart(self, objects):
+        """A minimal JMAP server; objects maps a type to its stored ids."""
+        requests = []
+
+        def request(container, port, method, path, body=None, *, headers=None, limit=None, timeout=60):
+            requests.append((path, headers.get("Authorization")))
+            if path == "/jmap/session":
+                return {"capabilities": {name: {} for name in haven_app.JMAP_USING},
+                        "primaryAccounts": {"urn:ietf:params:jmap:mail": "a1"},
+                        "apiUrl": "https://mail.test.hvn.nz/jmap/",
+                        "uploadUrl": "https://mail.test.hvn.nz/jmap/upload/{accountId}/"}
+            if path == "/jmap/upload/a1/":
+                self.assertTrue(body.startswith(b"From: ") or b"\r\nFrom: " in body)
+                return {"blobId": f"blob{len(requests)}"}
+            name, arguments, call = body["methodCalls"][0]
+            kind, _, verb = name.partition("/")
+            stored = objects.setdefault(kind, [])
+            if verb == "get" and kind == "Mailbox":
+                result = {"list": [{"id": "in", "role": "inbox"}, {"id": "out", "role": "sent"}]}
+            elif verb == "get" and arguments["ids"] is None:
+                result = {"list": [{"id": kind.lower(), "isDefault": True}]}
+            elif verb == "get":
+                result = {"list": [{"id": item} for item in arguments["ids"] if item in stored]}
+            else:
+                created = {}
+                for key, value in (arguments.get("emails") or arguments["create"]).items():
+                    stored.append(f"{kind}-{key}")
+                    created[key] = {"id": f"{kind}-{key}"}
+                result = {"created": created}
+            return {"methodResponses": [[name, result, call]]}
+        return request, requests
+
+    def test_demo_mail_imports_once_through_a_closed_recovery_window(self):
+        story = self.demo_story()
+        self.install_record("mail", published=True)
+        state = self.root / "sacred/state/mail"
+        state.mkdir(parents=True)
+        (state / "configured").write_text("configured\n")
+        (self.root / "sacred/secrets/mail").mkdir(parents=True)
+        recovery = self.root / "sacred/secrets/mail/stalwart.env"
+        objects = {}
+        request, requests = self.fake_stalwart(objects)
+        zone = haven_app.zoneinfo.ZoneInfo("Europe/Brussels")
+        references = haven_app.demo_references(datetime.date(2026, 3, 4))
+        owner = {"first_name": "Sam", "surname": "Peeters", "authentik_username": "sam"}
+        windows = []
+        self.enterContext(patch.object(haven_app, "wait_stalwart",
+                                       lambda ready: windows.append(recovery.read_text())))
+        self.enterContext(patch.object(haven_app, "compose"))
+        self.enterContext(patch.object(haven_app, "container_request", request))
+        failed = haven_app.seed_demo_mail(story, owner, references, zone, "test.hvn.nz")
+        self.assertEqual(failed, 0)
+        self.assertEqual(len(objects["Email"]), len(story["messages"]))
+        self.assertEqual(len(objects["CalendarEvent"]), len(story["events"]) + len(story["tasks"]))
+        self.assertEqual(len(objects["ContactCard"]), len(story["contacts"]))
+        self.assertRegex(windows[0], r"^STALWART_RECOVERY_ADMIN=admin:[A-Za-z0-9_-]{40,}\n$")
+        self.assertEqual(recovery.read_text(), "")
+        password = windows[0].strip().partition(":")[2]
+        login = base64.b64decode(requests[0][1].removeprefix("Basic ")).decode()
+        self.assertEqual(login, f"sam@test.hvn.nz%admin:{password}")
+
+        requests.clear()
+        self.assertEqual(haven_app.seed_demo_mail(story, owner, references, zone, "test.hvn.nz"), 0)
+        self.assertEqual(len(objects["Email"]), len(story["messages"]))
+        self.assertNotIn("/jmap/upload/a1/", [path for path, _ in requests])
+
+    def test_demo_mail_clears_recovery_credential_after_failure(self):
+        story = self.demo_story()
+        self.install_record("mail", published=True)
+        state = self.root / "sacred/state/mail"
+        state.mkdir(parents=True)
+        (state / "configured").write_text("configured\n")
+        (self.root / "sacred/secrets/mail").mkdir(parents=True)
+        recovery = self.root / "sacred/secrets/mail/stalwart.env"
+        self.enterContext(patch.object(haven_app, "wait_stalwart"))
+        compose = self.enterContext(patch.object(haven_app, "compose"))
+        self.enterContext(patch.object(haven_app, "container_request",
+                                       side_effect=haven_app.AppError("session refused")))
+        with self.assertRaisesRegex(haven_app.AppError, "session refused"):
+            haven_app.seed_demo_mail(story, {"authentik_username": "sam"}, haven_app.demo_references(
+                datetime.date(2026, 3, 4)), haven_app.zoneinfo.ZoneInfo("Europe/Brussels"), "test.hvn.nz")
+        self.assertEqual(recovery.read_text(), "")
+        self.assertEqual(compose.call_count, 2)
+
+    def immich_library_setup(self):
+        (self.root / "sacred/secrets/immich").mkdir(parents=True)
+        self.install_record("immich")
+        owner = self.root / "owner.json"
+        owner.write_text(json.dumps({"external_email": " Owner@Example.org "}))
+        configs = []
+        config = self.root / "sacred/secrets/immich/immich.json"
+        self.enterContext(patch.multiple(haven_app, OWNER=owner, compose=lambda *args: None,
+                                         account=lambda app: SimpleNamespace(pw_gid=os.getgid()),
+                                         wait_healthy=lambda app, data: configs.append(
+                                             json.loads(config.read_text()))))
+        return config, configs
+
+    def test_immich_pictures_library_is_created_with_temporary_password_login(self):
+        config, configs = self.immich_library_setup()
+        calls = []
+
+        def request(container, port, method, path, body=None, *, headers=None):
+            calls.append((method, path, body))
+            return {"/api/auth/login": {"accessToken": "token", "userId": "owner-id"},
+                    "/api/libraries": [] if method == "GET" else {"id": "library-id"}}.get(path)
+        record = {"app": "immich"}
+        with patch.object(haven_app, "container_request", request):
+            haven_app.immich_pictures_library("test.hvn.nz", {}, {"oidc_client_id": "c",
+                                              "oidc_client_secret": "s", "admin_password": "pw"}, record)
+        self.assertEqual([item["passwordLogin"]["enabled"] for item in configs], [True, False])
+        self.assertEqual(json.loads(config.read_text())["library"]["scan"]["cronExpression"], "0 0 * * *")
+        self.assertEqual(calls[0][2], {"email": "owner@example.org", "password": "pw"})
+        self.assertIn(("POST", "/api/libraries", {"ownerId": "owner-id", "name": "Pictures",
+                                                  "importPaths": ["/pictures"], "exclusionPatterns": []}),
+                      calls)
+        self.assertEqual(calls[-2][:2], ("POST", "/api/libraries/library-id/scan"))
+        self.assertEqual(calls[-1][:2], ("POST", "/api/auth/logout"))
+        self.assertEqual(record["pictures_library"], "library-id")
+        compose = (guest / "apps/immich/compose.yml").read_text()
+        self.assertIn('source: "${FILES}/Pictures", target: /pictures, read_only: true', compose)
+
+    def test_immich_password_login_is_disabled_again_after_failure(self):
+        config, configs = self.immich_library_setup()
+        record = {"app": "immich"}
+        with patch.object(haven_app, "container_request", side_effect=haven_app.AppError("login refused")):
+            with self.assertRaisesRegex(haven_app.AppError, "login refused"):
+                haven_app.immich_pictures_library("test.hvn.nz", {}, {"oidc_client_id": "c",
+                                                  "oidc_client_secret": "s", "admin_password": "pw"}, record)
+        self.assertFalse(json.loads(config.read_text())["passwordLogin"]["enabled"])
+        self.assertNotIn("pictures_library", record)
+
+
+    def test_immich_password_login_is_disabled_when_enabling_it_fails(self):
+        config, _ = self.immich_library_setup()
+        calls = []
+
+        def wait_healthy(app, data):
+            calls.append(json.loads(config.read_text())["passwordLogin"]["enabled"])
+            if len(calls) == 1:
+                raise haven_app.AppError("immich did not become healthy")
+
+        with patch.object(haven_app, "wait_healthy", wait_healthy):
+            with self.assertRaisesRegex(haven_app.AppError, "did not become healthy"):
+                haven_app.immich_pictures_library("test.hvn.nz", {}, {"oidc_client_id": "c",
+                                                  "oidc_client_secret": "s", "admin_password": "pw"}, {})
+        self.assertEqual(calls, [True, False])
+        self.assertFalse(json.loads(config.read_text())["passwordLogin"]["enabled"])
 
 if __name__ == "__main__":
     unittest.main()

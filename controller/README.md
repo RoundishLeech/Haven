@@ -138,10 +138,13 @@ sudo haven-app status
 sudo haven-app recreate immich      # or --all; keeps data
 sudo haven-app remove immich        # keeps data and secrets
 sudo haven-app install-all          # installs every app not yet installed
+sudo haven-app seed-demo            # optional fictional demo files, mail, calendar, tasks and contacts
 sudo journalctl -u haven-apps.service --no-pager
 ```
 
-For app development on a disposable pilot Haven, `sudo haven-app dev-reset` (or **Development reset** on `/install/`) deletes app data (except VS Code settings and extensions, and Vaultwarden vaults; projects are in `files/code/`) and reinstalls every app from the newest `guest-v*` GitHub release, including pre-releases. To test code, merge it and publish the release first. The reset replaces only `haven-app.py` and the app recipes, so changes to foundation scripts, including `haven-install.py`, still need a fresh VM. The release's own `.sha256` file checks download integrity, not authenticity. Behaviour and limitations are described under [Optional pilot apps](../docs/architecture.md#optional-pilot-apps).
+For app development on a disposable pilot Haven, `sudo haven-app dev-reset` (or **Development reset** on `/install/`) deletes app data (except VS Code settings and extensions, and Vaultwarden vaults; projects are in `files/code/`) and reinstalls every app from the newest `guest-v*` GitHub release, including pre-releases. To test code, merge it and publish the release first. The reset replaces only `haven-app.py`, the app recipes and the demo pack, and deletes unchanged demo files, so changes to foundation scripts, including `haven-install.py`, still need a fresh VM. The release's own `.sha256` file checks download integrity, not authenticity. Behaviour and limitations are described under [Optional pilot apps](../docs/architecture.md#optional-pilot-apps).
+
+`seed-demo` adds the fictional Nete Energy Co-op and Repair Café story described under [Demo data](../docs/architecture.md#demo-data). Install Mail first to also seed mail, calendar, tasks and contacts; Stalwart restarts twice while it runs. Photos go to `files/Pictures/Demo/`, which Immich reads as an external library and scans nightly. This has not yet been verified on a live Haven.
 
 Store only disposable data in these apps; both disks are unencrypted. Immich mobile apps and machine learning are not available.
 

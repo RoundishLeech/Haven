@@ -1,0 +1,27 @@
+# Repair Café run sheet
+Nete Energy Co-op workshop, Mol. Session on {date:repair}.
+
+## Timings
+09:15  Volunteers arrive, coffee, set out tables and signs
+09:45  Short briefing by Jonas: tables, safety, new volunteers
+10:00  Doors open; welcome desk starts registering items
+12:30  Staggered lunch breaks (two volunteers per table at all times)
+15:30  Last items accepted
+16:00  Doors close; tidy up, count repairs, fill in the repair log
+16:30  Volunteers' drink
+
+## Tables
+Welcome desk: Ines and one volunteer. Register every item, explain the house rules, hand out a number.
+Electrical 1: Pieter and Luc. Lamps, kettles, toasters, vacuum cleaners.
+Electrical 2: Ward and Nadia. Radios, small electronics, chargers.
+Sewing and textiles: Anke and Rita. Two machines; bring extra thread.
+Bicycles: Jef and two new volunteers. Use the outdoor area if it is dry.
+Sharpening and woodwork: Marc. Knives, garden tools, small furniture.
+Coffee corner: rotating; coffee and cake are free, donations welcome.
+Co-op stand: {owner_name}. Demo solar panel and membership forms by the entrance.
+
+## Reminders
+Visitors stay with their item and help with the repair wherever possible.
+Nothing with a mains plug is opened before it is unplugged.
+Items that cannot be repaired go home with their owner, not in our bins.
+Record every item in the repair log, fixed or not.

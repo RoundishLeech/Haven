@@ -1,0 +1,563 @@
+# Demo mail for the Nete Energy Co-op story; see story.json for the cast and date references.
+# Each message starts with "=== key", then headers, a blank line and a plain-text body.
+# From/To/Cc name contacts by key, or "owner". Flags: seen, flagged, answered.
+# Attach: doc:<document key> or photo:<file>. Reply: the key of the message being answered.
+# Tokens: {owner_first}, {owner_name}, {date:<day reference>}.
+
+=== solar-offer
+From: bram
+To: owner
+Day: today-25 10:12
+Subject: Sports hall roof for community solar?
+Flags: seen answered
+
+Dear {owner_first},
+
+Following our chat at the climate table last month: the council has agreed in principle to make the roof of the municipal sports hall available for a community-owned solar installation.
+
+The roof is roughly 1,100 m2, south-facing with a slight pitch, and was renewed four years ago. Our first estimate is room for about 120 kWp. The hall itself uses a lot of electricity in the evenings and weekends, so a good share of the production could be used on site.
+
+We would prefer a citizens' cooperative over a commercial developer, which is why I am writing to you first. Would Nete Energy Co-op be interested in exploring this? If so, I can share the roof drawings and the last three years of consumption data.
+
+Kind regards,
+Bram Mertens
+Sustainability officer, Municipality of Mol
+
+=== solar-offer-reply
+From: owner
+To: bram
+Day: today-24 08:47
+Subject: Re: Sports hall roof for community solar?
+Reply: solar-offer
+Flags: seen
+
+Dear Bram,
+
+Thank you, this is very good news, and yes, we are definitely interested.
+
+Please send the drawings and consumption data. I will ask Kempen Solar, who installed our last two rooftop projects, to prepare a first proposal. If the numbers work, I would like to present it to members at the AGM and open a share offer to finance it.
+
+Best regards,
+{owner_name}
+General manager, Nete Energy Co-op
+
+=== q4-report
+From: sofie
+To: owner
+Day: today-18 10:02
+Subject: Q4 production report
+Flags: seen answered
+Attach: doc:production-report
+
+Hi {owner_first},
+
+Attached is the production report for the fourth quarter. In short:
+
+- Total production was 1,412 MWh, 6% below forecast.
+- The rooftop solar portfolio did slightly better than expected.
+- Turbine 2 at Achterbos lost almost nine days to the gearbox repair in November, which explains most of the shortfall.
+
+Revenue is still within budget thanks to the higher market prices in December. I'd like to go through it with you before it goes on the website.
+
+Sofie
+
+=== q4-report-reply
+From: owner
+To: sofie
+Day: today-17 11:20
+Subject: Re: Q4 production report
+Reply: q4-report
+Flags: seen
+
+Thanks Sofie, clear as always.
+
+Could you add a short note about the gearbox repair and the warranty claim? Members will ask about it at the AGM. Otherwise it's good to publish.
+
+{owner_first}
+
+=== agm-date
+From: lotte
+To: owner
+Cc: sofie
+Day: today-20 11:15
+Subject: AGM date and draft agenda
+Flags: seen
+Attach: doc:agm-agenda
+
+Hello both,
+
+The board agreed on {date:agm} for the AGM, at 't Getouw again. I've attached a draft agenda. Please check whether I've missed anything, especially around the sports hall project, which I think deserves its own item.
+
+Remember that the notice must go out three weeks in advance.
+
+Warm regards,
+Lotte
+
+=== donated-iron
+From: pieter
+To: owner
+Cc: jonas
+Day: today-19 19:24
+Subject: Donated soldering station
+Flags: seen
+Attach: photo:soldering-iron.jpg
+
+Hi {owner_first},
+
+Good news: a retired TV repairman from Balen dropped off his soldering station and a box of spare parts at my house. It works fine, photo attached. I'd like to keep it at the workshop for the electronics table, if that's alright.
+
+Pieter
+
+=== pat-testing
+From: pieter
+To: owner
+Cc: jonas
+Day: today-14 21:03
+Subject: PAT testing before the next session
+Flags: seen flagged
+
+Hi {owner_first},
+
+It is a year since we last tested the shared tools, so I'd like to do the PAT testing on {date:repair-7}, in the evening. It covers the soldering stations, the two hot-air guns, the sewing machines, all extension cords and the coffee machine.
+
+Could you make sure the workshop is open from 18:30? I'll bring the tester and the labels. If anything fails, we take it out of service until it's fixed.
+
+Pieter
+
+=== insurance-request
+From: koen
+To: owner
+Day: today-11 09:30
+Subject: Renewal: volunteer liability cover for the Repair Café
+Flags: seen answered
+
+Dear {owner_name},
+
+Your policy covering the Repair Café volunteers and visitors is due for renewal next month. To prepare the quote, the insurer asks for:
+
+1. the approximate number of volunteers and sessions per year;
+2. your current house rules or safety procedures;
+3. confirmation that electrical tools are tested periodically.
+
+Could you send these by the end of next week?
+
+Kind regards,
+Koen Dierckx
+Dierckx Insurance Brokers
+
+=== insurance-reply
+From: owner
+To: koen
+Day: today-10 16:05
+Subject: Re: Renewal: volunteer liability cover for the Repair Café
+Reply: insurance-request
+Flags: seen
+Attach: doc:house-rules
+
+Dear Koen,
+
+Here is the information:
+
+1. About 18 regular volunteers, and 11 sessions a year (we skip August).
+2. Our house rules and safety procedures are attached.
+3. Shared tools are PAT tested every year; the next test is on {date:repair-7}.
+
+Best regards,
+{owner_name}
+
+=== insurance-quote
+From: koen
+To: owner
+Day: today-2 15:41
+Subject: Re: Renewal: volunteer liability cover for the Repair Café
+Reply: insurance-reply
+Flags: flagged
+
+Dear {owner_name},
+
+Thank you. The insurer has confirmed the renewal on the same terms, with a premium of EUR 412 per year, a 3% increase. The house rules were well received.
+
+Please sign the renewal form before {date:today+6} so the cover continues without a gap. I'll send the form through the usual signing service.
+
+Kind regards,
+Koen
+
+=== solar-proposal
+From: elif
+To: owner
+Cc: bram
+Day: today-16 15:47
+Subject: Proposal: sports hall solar installation
+Flags: seen answered
+Attach: doc:solar-proposal, photo:solar-wall-school-building.jpg
+
+Dear {owner_first},
+
+Please find our first proposal for the sports hall attached. We propose 126 kWp on the roof, with an estimated yield of 118 MWh a year. The photo shows a comparable installation we completed on a school building last year.
+
+The main open point is the structural survey. The roof was renewed recently, but we need the engineer's confirmation that it can carry the extra load.
+
+Happy to go through it whenever suits you.
+
+Best regards,
+Elif Yilmaz
+Project manager, Kempen Solar
+
+=== solar-proposal-reply
+From: owner
+To: elif
+Cc: bram
+Day: today-15 09:12
+Subject: Re: Proposal: sports hall solar installation
+Reply: solar-proposal
+Flags: seen
+
+Dear Elif,
+
+Thank you, this looks promising. Two questions before I take it to the board:
+
+- Does the price include the grid connection upgrade, or is that a separate cost?
+- Could you add a scenario with a small battery, so the hall can use more of its own production in the evenings?
+
+Bram, could you arrange access to the roof for the structural engineer?
+
+Best regards,
+{owner_name}
+
+=== survey-ok
+From: elif
+To: owner
+Cc: bram
+Day: today-4 11:26
+Subject: Re: Proposal: sports hall solar installation
+Reply: solar-proposal-reply
+Flags: seen flagged
+
+Dear {owner_first},
+
+Good news: the structural engineer confirmed that the roof can carry the installation without reinforcement. The grid connection upgrade is included in the price. I'll send the battery scenario next week.
+
+Shall we do the site visit on {date:today+5} at 10:00? Bram has confirmed he can let us in.
+
+Best regards,
+Elif
+
+=== sharing-pilot
+From: bram
+To: owner
+Day: today-8 13:55
+Subject: Energy-sharing pilot in Ezaart
+Flags: seen answered
+
+Dear {owner_first},
+
+As you know, Flanders now allows energy sharing between households and community organisations. The council wants to run a small pilot in the Ezaart neighbourhood with about 30 households sharing electricity from the co-op's rooftop installations.
+
+Could we meet to discuss the role the co-op could play? I can do {date:today+3} at 14:00 at the town hall.
+
+Kind regards,
+Bram
+
+=== sharing-pilot-reply
+From: owner
+To: bram
+Day: today-7 17:30
+Subject: Re: Energy-sharing pilot in Ezaart
+Reply: sharing-pilot
+Flags: seen
+
+Dear Bram,
+
+That works for me. I'll bring the results of our member survey; about 40 members in Ezaart said they would like to take part in something like this. I've started some notes on how the co-op could act as the sharing organiser.
+
+See you then,
+{owner_name}
+
+=== new-members
+From: ines
+To: owner
+Day: today-7 14:20
+Subject: New members this month and welcome pack
+Flags: seen
+Attach: doc:welcome-pack
+
+Hi {owner_first},
+
+We had 14 new member applications this month, most of them after the article in the local paper. I've checked them all and they can be added to the share register once the board approves them.
+
+I've also refreshed the welcome pack (attached). Could you read the section on dividends? I wasn't sure how to phrase the cap.
+
+Ines
+
+=== dividend-question
+From: mieke
+To: owner
+Day: today-13 20:41
+Subject: Question about the dividend
+Flags: seen answered
+
+Hello,
+
+I've been a member for three years and I'm very happy with the co-op. A neighbour asked me whether the dividend is guaranteed, and I wasn't sure what to tell him. Could you explain how the dividend is decided?
+
+Thank you,
+Mieke Goossens
+
+=== dividend-answer
+From: owner
+To: mieke
+Day: today-12 08:35
+Subject: Re: Question about the dividend
+Reply: dividend-question
+Flags: seen
+
+Dear Mieke,
+
+Thank you for asking. The dividend is not guaranteed. Each year the board proposes a dividend based on the results, and the members decide at the AGM. As a recognised cooperative, it is capped at 6% of the share value. For the past three years it has been between 2% and 3%.
+
+Your neighbour is very welcome at the AGM on {date:agm} if he'd like to learn more.
+
+Kind regards,
+{owner_name}
+
+=== extra-shares
+From: mieke
+To: owner
+Day: today-2 19:58
+Subject: Extra shares for my daughter
+Flags:
+
+Hello again,
+
+My daughter has just turned 18 and would like to become a member too. Can I buy shares in her name, or does she need to apply herself? And is the new share offer for the sports hall already open?
+
+Thanks,
+Mieke
+
+=== share-offer
+From: ines
+To: owner
+Day: today 09:05
+Subject: Updated share offer summary
+Flags:
+Attach: doc:share-offer
+
+Hi {owner_first},
+
+Here is the updated share offer summary with the sports hall project added. Sofie checked the figures. If you're happy with it, I'll include it in the AGM mailing.
+
+Ines
+
+=== school-request
+From: hamza
+To: owner
+Day: today-10 16:12
+Subject: Classroom visit about renewable energy?
+Flags: seen answered
+
+Dear {owner_name},
+
+I teach year 6 at Sint-Jan Primary School. This term our class is working on energy and climate, and the children have many questions about the wind turbines they see from the motorway. Would someone from the co-op be willing to visit the class for an hour or so?
+
+Best wishes,
+Hamza El Amrani
+
+=== school-reply
+From: owner
+To: hamza
+Day: today-9 07:58
+Subject: Re: Classroom visit about renewable energy?
+Reply: school-request
+Flags: seen
+
+Dear Hamza,
+
+We'd love to. I can come on {date:today+12} at 13:30 and bring a small solar panel and a multimeter so the children can measure the output themselves.
+
+Best regards,
+{owner_name}
+
+=== school-confirm
+From: hamza
+To: owner
+Day: today-1 12:44
+Subject: Re: Classroom visit about renewable energy?
+Reply: school-reply
+Flags:
+
+Dear {owner_name},
+
+Perfect, that's in our calendar. There will be 24 pupils. Several of them want to bring broken toys to the Repair Café afterwards, so you may see a few familiar faces there!
+
+Thank you,
+Hamza
+
+=== press-request
+From: thomas
+To: owner
+Day: today-5 10:31
+Subject: Interview request: Kempen Post
+Flags: seen answered
+
+Hello {owner_first},
+
+I'm writing a feature for the Kempen Post about citizen initiatives in the region, and I'd like to include Nete Energy Co-op and the Repair Café you host. Could we meet for an interview of about 45 minutes?
+
+Best,
+Thomas Verbeeck
+Kempen Post
+
+=== press-reply
+From: owner
+To: thomas
+Day: today-4 09:18
+Subject: Re: Interview request: Kempen Post
+Reply: press-request
+Flags: seen
+
+Hello Thomas,
+
+Gladly. Why not come to the Repair Café on {date:repair}? We could talk at 11:00, and you'll see the volunteers at work.
+
+Best regards,
+{owner_name}
+
+=== press-photos
+From: thomas
+To: owner
+Day: today 08:16
+Subject: Re: Interview request: Kempen Post
+Reply: press-reply
+Flags:
+
+Hello {owner_first},
+
+Great, 11:00 on {date:repair} it is. Do you have a few photos from a previous session that we could use with the article? Our photographer will come along too, but it's nice to have some options.
+
+Thomas
+
+=== last-session
+From: jonas
+To: owner
+Cc: pieter, anke
+Day: repair-26 21:14
+Subject: Last Saturday: 31 items, 22 fixed!
+Flags: seen
+Attach: photo:repair-cafe-busy-session.jpg, photo:repair-cafe-sewing-table.jpg, doc:repair-log
+
+Hi all,
+
+What a day! We had 31 items in, 22 fixed, 5 that need a spare part and 4 that were beyond saving. The repair log is attached.
+
+Highlights: a 1970s radio that works again, three bicycles and a very happy lady whose wedding dress now fits again (thanks Anke!).
+
+Photos attached. Thanks everyone!
+
+Jonas
+
+=== next-session
+From: jonas
+To: owner
+Day: today-9 08:40
+Subject: Planning the next Repair Café
+Flags: seen answered
+Attach: doc:run-sheet
+
+Hi {owner_first},
+
+Here's the draft run sheet for the session on {date:repair}. Could you confirm the main hall is booked? We expect more visitors after the newspaper piece, so I'd like to add a second electrical table.
+
+Also, would you set up the co-op stand again? People always ask about the solar panels.
+
+Jonas
+
+=== next-session-reply
+From: owner
+To: jonas
+Day: today-8 10:02
+Subject: Re: Planning the next Repair Café
+Reply: next-session
+Flags: seen
+
+Hi Jonas,
+
+The main hall is booked from 09:00. A second electrical table is fine; there are enough sockets on the east wall. I'll set up the co-op stand by the entrance with the demo panel and some membership forms.
+
+I'll also bring coffee and cake for the volunteers.
+
+{owner_first}
+
+=== sewing-table
+From: anke
+To: owner
+Cc: jonas
+Day: today-5 18:22
+Subject: Sewing table
+Flags: seen
+
+Hi {owner_first},
+
+For the next session I'll bring my own machine as a second one for the sewing table. We'll need two more extension cords, as the old one failed last time. Could the co-op buy them?
+
+Anke
+
+=== final-rota
+From: jonas
+To: owner
+Cc: pieter, anke
+Day: today-1 20:12
+Subject: Final volunteer rota
+Flags: flagged
+
+Hi all,
+
+The final rota for {date:repair} is in the shared folder (Volunteer rota.txt). We have 14 volunteers, including two new ones on the bicycle table.
+
+Setup evening is on {date:repair-1} at 19:00 for anyone who can help.
+
+Jonas
+
+=== board-minutes
+From: lotte
+To: owner
+Cc: sofie
+Day: today-3 21:40
+Subject: Board minutes and pre-AGM meeting
+Flags: flagged
+Attach: doc:board-minutes
+
+Hello both,
+
+Attached are the minutes of this month's board meeting. Please check the actions assigned to you.
+
+We'll meet again on {date:agm-14} at 19:00 to finalise the accounts and the dividend proposal before the AGM.
+
+Lotte
+
+=== dividend-proposal
+From: sofie
+To: owner
+Cc: lotte
+Day: today-12 14:03
+Subject: Accounts and dividend proposal
+Flags: seen
+
+Hi both,
+
+The accountant will deliver the final accounts by {date:agm-10}. Based on the draft figures, I suggest proposing a 2.5% dividend, keeping the rest in reserve for the sports hall project.
+
+Sofie
+
+=== newsletter
+From: ines
+To: owner
+Day: today-3 12:10
+Subject: Newsletter draft
+Flags: seen
+Attach: doc:newsletter
+
+Hi {owner_first},
+
+The draft newsletter is attached, and also in the shared folder. I left space for your manager's column. Could you send me something by {date:today+5}?
+
+Ines

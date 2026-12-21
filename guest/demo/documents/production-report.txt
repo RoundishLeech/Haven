@@ -1,0 +1,22 @@
+# Q4 production report
+Nete Energy Co-op cv. Prepared by Sofie Janssens, finance and administration.
+
+## Summary
+Total production in the fourth quarter was 1,412 MWh against a forecast of 1,502 MWh (-6%). The shortfall is almost entirely explained by the unplanned outage of turbine 2 at Achterbos. The rooftop solar portfolio performed 3% above forecast.
+
+## Production by installation (MWh)
+Installation                      Forecast   Actual   Difference
+Wind turbine 1, Achterbos             612       627       +2%
+Wind turbine 2, Achterbos             598       481      -20%
+Rooftop solar, 23 sites              221       228       +3%
+Ground-mounted solar, Ezaart          71        76        +7%
+Total                              1,502     1,412       -6%
+
+## Turbine 2 outage
+Turbine 2 stopped on 9 November after a gearbox bearing fault was detected by the condition monitoring system. It returned to service nine days later after the bearing was replaced. The repair is covered by the manufacturer's warranty; the claim for lost production has been accepted.
+
+## Financial impact
+Revenue for the quarter was within 1% of budget, because higher market prices in December compensated for the lower production.
+
+## Outlook
+No major maintenance is planned for the first quarter. The sports hall project would add about 118 MWh a year from its first full year of operation.

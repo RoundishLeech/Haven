@@ -18,6 +18,8 @@ services:
     volumes:
       # Originals live in the owner's files; derived media stays in app state.
       - {type: bind, source: "${PHOTOS}", target: /data, bind: {create_host_path: false}}
+      # files/Pictures is the owner's external library; Immich only reads it.
+      - {type: bind, source: "${FILES}/Pictures", target: /pictures, read_only: true, bind: {create_host_path: false}}
       - {type: bind, source: "${STATE}/thumbs", target: /data/thumbs, bind: {create_host_path: false}}
       - {type: bind, source: "${STATE}/encoded-video", target: /data/encoded-video, bind: {create_host_path: false}}
       - {type: bind, source: "${STATE}/profile", target: /data/profile, bind: {create_host_path: false}}

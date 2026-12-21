@@ -1,0 +1,30 @@
+Energy-sharing pilot, Ezaart - working notes
+============================================
+
+Meeting with Bram Mertens (municipality): {date:today+3}, 14:00, town hall.
+
+Background
+- Flemish rules now allow energy sharing between households and community
+  organisations through the grid operator.
+- Pilot idea: about 30 households in Ezaart share electricity from the
+  co-op's ground-mounted solar park and nearby rooftops.
+
+What the co-op could do
+- Act as the sharing organiser: sign up households, agree the sharing key,
+  register with the grid operator.
+- Offer a simple, fixed price per kWh for shared electricity.
+- Combine with energy coaching for households with high bills.
+
+Open questions
+- Who pays the administration costs during the pilot?
+- How do we handle households with a different supplier?
+- Do participants need to be members of the co-op?
+- How do we measure the effect on bills? Ask Sofie.
+
+Member survey
+- 40 members in Ezaart said they would like to take part.
+- 12 of them already have their own solar panels.
+
+To do
+- Ask the grid operator for the registration process and timeline.
+- Draft a one-page explanation for households.
