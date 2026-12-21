@@ -10,8 +10,12 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     # NGINX's Authentik forward auth is the only sign-in, so code-server's own password is off.
+    # --enable-remote-storage keeps browser state, including extension sign-ins, in /home/coder
+    # instead of the browser; secrets there are not encrypted.
+    # --disable-workspace-trust treats every opened folder as trusted, without a prompt.
     command: ["--bind-addr", "0.0.0.0:8080", "--auth", "none", "--disable-telemetry",
-              "--disable-update-check", "/files/code"]
+              "--disable-update-check", "--enable-remote-storage", "--disable-workspace-trust",
+              "/files/code"]
     environment:
       HOME: /home/coder
     volumes:
