@@ -18,7 +18,7 @@ LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 GUEST_REPO = "RoundishLeech/Haven"
 GUEST_RELEASES = f"https://api.github.com/repos/{GUEST_REPO}/releases?per_page=50"
 GUEST_BUNDLE = "haven-guest.tar.gz"
-GUEST_TAG = re.compile(r"guest-v\d+\.\d+\.\d+(?:-pilot\.\d+)?")
+GUEST_TAG = re.compile(r"guest-v[0-9]+\.[0-9]+\.[0-9]+(?:-pilot\.[0-9]+)?")
 
 
 def positive_integer(value, name):
