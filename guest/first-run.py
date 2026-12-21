@@ -189,6 +189,9 @@ def provision_app_admin(token, token_path=APP_ADMIN_TOKEN):
                               "authentik_providers_oauth2.change_oauth2provider",
                               "authentik_providers_oauth2.delete_oauth2provider",
                               "authentik_providers_oauth2.view_scopemapping",
+                              # Apps with email_verified_claim false get their own email mapping.
+                              "authentik_providers_oauth2.add_scopemapping",
+                              "authentik_providers_oauth2.delete_scopemapping",
                               # Lists keypair metadata to pick a public client's signing key;
                               # certificate and key contents need separate permissions.
                               "authentik_crypto.view_certificatekeypair",

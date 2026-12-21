@@ -800,9 +800,15 @@ def check_auth(app, data, host, timeout=AUTH_TIMEOUT):
         time.sleep(3)
     else:
         raise AppError(f"{web_host} did not redirect unauthenticated requests to Authentik: {result!r}")
+    # NGINX reload returns before old workers exit; they can still answer without this route.
     for path in data.get("blocked_paths", []):
-        if not probe(host, web_host, path + "/").startswith("403"):
-            raise AppError(f"{app} path {path} is not blocked")
+        while True:
+            result = probe(host, web_host, path + "/")
+            if result.startswith("403"):
+                break
+            if result.startswith("200") or time.monotonic() >= deadline:
+                raise AppError(f"{app} path {path} is not blocked: {result!r}")
+            time.sleep(3)
 
 
 def immich_admin(private):

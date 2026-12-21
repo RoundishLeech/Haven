@@ -219,6 +219,9 @@ class FirstRunTests(unittest.TestCase):
         self.assertIn("authentik_providers_proxy.add_proxyprovider", global_permissions)
         self.assertIn("authentik_outposts.change_outpost", global_permissions)
         self.assertIn("authentik_crypto.view_certificatekeypair", global_permissions)
+        self.assertIn("authentik_providers_oauth2.add_scopemapping", global_permissions)
+        self.assertIn("authentik_providers_oauth2.delete_scopemapping", global_permissions)
+        self.assertNotIn("authentik_providers_oauth2.change_scopemapping", global_permissions)
         self.assertFalse(any(permission.startswith("authentik_crypto.view_certificatekeypair_")
                              for permission in global_permissions))
         self.assertFalse(any("model" in call.args[3] for call in request.call_args_list

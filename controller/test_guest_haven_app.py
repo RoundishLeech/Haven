@@ -282,6 +282,28 @@ class HavenAppTests(unittest.TestCase):
         self.assertIn("location ~ ^/admin(/|$) { return 403; }", route)
         self.assertIn("location ~ ^/icons(/|$) { return 403; }", route)
 
+    def test_auth_check_waits_for_reloaded_nginx_to_block_paths(self):
+        data = haven_app.recipe("vaultwarden")
+        start = "302 https://vaultwarden.test.hvn.nz/outpost.goauthentik.io/start?rd=x"
+        responses = {"/": [start], "/admin/": ["403 "], "/icons/": ["404 ", "403 "]}
+        with patch.object(haven_app, "probe", side_effect=lambda host, name, path="/":
+                          responses[path].pop(0)) as probe, \
+                patch.object(haven_app.time, "sleep"):
+            haven_app.check_auth("vaultwarden", data, "test.hvn.nz")
+        self.assertEqual([call.args[2] for call in probe.call_args_list[1:]],
+                         ["/admin/", "/icons/", "/icons/"])
+
+    def test_auth_check_fails_when_blocked_path_is_served_or_never_blocked(self):
+        data = haven_app.recipe("vaultwarden")
+        start = "302 https://vaultwarden.test.hvn.nz/outpost.goauthentik.io/start?rd=x"
+        for blocked, timeout in (("200 ", 60), ("404 ", 0.2)):
+            with self.subTest(blocked=blocked), \
+                    patch.object(haven_app, "probe", side_effect=lambda host, name, path="/":
+                                 start if path == "/" else blocked), \
+                    patch.object(haven_app.time, "sleep"):
+                with self.assertRaisesRegex(haven_app.AppError, "/admin is not blocked"):
+                    haven_app.check_auth("vaultwarden", data, "test.hvn.nz", timeout=timeout)
+
     def test_vaultwarden_compose_is_hardened_and_sso_only(self):
         compose = (guest / "apps/vaultwarden/compose.yml").read_text()
         self.assertRegex(compose, r"image: docker\.io/vaultwarden/server:\S+@sha256:[0-9a-f]{64}\n")
