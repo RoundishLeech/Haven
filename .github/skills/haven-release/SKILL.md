@@ -9,11 +9,13 @@ description: Publish a Haven guest release with tools/publish-release.py from a 
 
 `tools/publish-release.py` requires branch `main`, identical to `origin/main`, with nothing uncommitted under `guest/` or `tools/`. It picks the next `guest-vX.Y.Z-pilot.N` tag, builds `haven-guest.tar.gz` from Git-tracked files and publishes it with its `.sha256` file.
 
-Publish from the primary checkout, which stays on a clean `main` because all work happens in worktrees. If it has uncommitted changes under `guest/` or `tools/`, stop and ask the owner to move them to a branch; do not stash, commit or discard them.
+Publish from the primary checkout, which stays on a clean `main` because all work happens in worktrees. The script's own check covers only `guest/` and `tools/`, so first confirm the whole working tree is clean: `git status --porcelain` must print nothing, including staged and untracked files. If it prints anything, stop and ask the owner to move that work to a branch; do not stash, commit or discard it, and do not switch branches or pull.
 
 ```sh
+test -z "$(git status --porcelain)" || { git status --short; exit 1; }
 git switch main
 git pull --ff-only
+test -z "$(git status --porcelain)" || { git status --short; exit 1; }
 python3 tools/publish-release.py
 ```
 
