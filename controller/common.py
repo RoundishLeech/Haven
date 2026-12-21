@@ -108,6 +108,7 @@ def first_boot_user_data(request, disks=None):
                                    "acme_email": request.get("acme_email", "hosting@hvn.nz")}) + "\n",
         }],
         "runcmd": [["/usr/bin/python3", "/usr/local/sbin/haven-bootstrap.py"]],
+        "ssh_pwauth": False,
     }
     user_data = "#cloud-config\n" + json.dumps(config, ensure_ascii=True) + "\n"
     if len(user_data.encode("utf-8")) >= 16384:

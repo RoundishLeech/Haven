@@ -50,6 +50,8 @@ FALCO_VERSION = "0.45.2"
 FALCO_KEY = "falcosecurity-B35B1B1F.asc"
 KEYRINGS = Path("/usr/share/keyrings")
 APT_SOURCES = Path("/etc/apt/sources.list.d")
+# sshd keeps the first value it reads, and drop-ins are read in name order before sshd_config.
+SSHD_DROP_IN = Path("/etc/ssh/sshd_config.d/00-haven.conf")
 
 
 def progress(message):
@@ -443,6 +445,17 @@ def configure_firewall():
         raise RuntimeError("host firewall is not active")
 
 
+def configure_ssh():
+    SSHD_DROP_IN.unlink(missing_ok=True)
+    write(SSHD_DROP_IN, "PasswordAuthentication no\nKbdInteractiveAuthentication no\n", 0o644)
+    run("sshd", "-t")
+    run("systemctl", "reload", "ssh.service")
+    effective = run("sshd", "-T", capture=True).stdout.lower().splitlines()
+    for setting in ("passwordauthentication no", "kbdinteractiveauthentication no"):
+        if setting not in effective:
+            raise RuntimeError(f"SSH password login is still enabled ({setting.split()[0]})")
+
+
 def prepare_app_storage():
     for name in ("config", "secrets", "state", "files", "files/photos"):
         (SACRED / name).mkdir(mode=0o700)
@@ -698,6 +711,7 @@ def setup():
     verify_disks()
     provision("Preparing pilot app accounts and sacred storage", prepare_app_storage)
     provision("Waiting for clock synchronization (up to 2 minutes)", wait_for_clock)
+    provision("Disabling SSH password login", configure_ssh)
     provision("Configuring host firewall", configure_firewall)
     address = public_ipv4()
     provision("Configuring authoritative DNS", configure_dns, hostname, address)
