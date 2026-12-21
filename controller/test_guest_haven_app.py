@@ -73,6 +73,7 @@ class HavenAppTests(unittest.TestCase):
         self.assertIn("pull_policy: never", compose)
         self.assertIn('"--auth", "none"', compose)
         self.assertIn('"--enable-remote-storage"', compose)
+        self.assertIn('"--disable-workspace-trust"', compose)
         self.assertIn("cap_drop: [ALL]", compose)
         self.assertNotIn("docker.sock", compose)
         self.assertNotIn("\n    ports:", compose)
