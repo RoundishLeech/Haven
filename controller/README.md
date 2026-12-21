@@ -123,7 +123,7 @@ The service checks renewal; it does not force issuance when a certificate is not
 After a successful claim, install optional apps on the VM as root. Each install downloads pinned images and can take several minutes; it reports `https://<app>.<hostname>/` when the route is verified:
 
 ```sh
-sudo haven-app install filestash    # or immich, mail, hermes, openwebui, vscode
+sudo haven-app install filestash    # or immich, mail, hermes, openwebui, vscode, vaultwarden
 sudo haven-app status
 sudo haven-app recreate immich      # or --all; keeps data
 sudo haven-app remove immich        # keeps data and secrets
@@ -131,7 +131,7 @@ sudo haven-app install-all          # installs every app not yet installed
 sudo journalctl -u haven-apps.service --no-pager
 ```
 
-For app development on a disposable pilot Haven, `sudo haven-app dev-reset` (or **Development reset** on `/install/`) deletes app data (except VS Code settings and extensions; projects are in `files/code/`) and reinstalls every app from the newest `guest-v*` GitHub release, including pre-releases. To test code, merge it and publish the release first. The reset replaces only `haven-app.py` and the app recipes, so changes to foundation scripts, including `haven-install.py`, still need a fresh VM. The release's own `.sha256` file checks download integrity, not authenticity. Behaviour and limitations are described under [Optional pilot apps](../docs/architecture.md#optional-pilot-apps).
+For app development on a disposable pilot Haven, `sudo haven-app dev-reset` (or **Development reset** on `/install/`) deletes app data (except VS Code settings and extensions, and Vaultwarden vaults; projects are in `files/code/`) and reinstalls every app from the newest `guest-v*` GitHub release, including pre-releases. To test code, merge it and publish the release first. The reset replaces only `haven-app.py` and the app recipes, so changes to foundation scripts, including `haven-install.py`, still need a fresh VM. The release's own `.sha256` file checks download integrity, not authenticity. Behaviour and limitations are described under [Optional pilot apps](../docs/architecture.md#optional-pilot-apps).
 
 Store only disposable data in these apps; both disks are unencrypted. Immich mobile apps and machine learning are not available.
 
