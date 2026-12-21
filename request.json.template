@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "provider": "vultr",
+  "hostname": "haven1.hvn.nz",
+  "acme_email": "hosting@hvn.nz",
+  "region": "syd",
+  "plan": "vhp-4c-8gb-amd",
+  "os_id": 2625,
+  "sshkey_ids": ["00000000-0000-0000-0000-000000000000"],
+  "firewall_group_id": "00000000-0000-0000-0000-000000000000",
+  "disks": {
+    "bootstrap": {"size_gb": 50, "block_type": "high_perf"},
+    "sacred": {"size_gb": 20, "block_type": "high_perf"}
+  }
+}

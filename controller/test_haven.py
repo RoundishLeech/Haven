@@ -1,4 +1,5 @@
 import copy
+import hashlib
 import http.client
 import io
 import json
@@ -10,6 +11,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+import common
 import haven
 
 
@@ -70,6 +72,9 @@ class RequestTests(unittest.TestCase):
             {"guest_bundle": {"url": "https://example.com/guest.tar.gz", "sha256": "bad"}},
             {"guest_bundle": {"url": "https://example.com/guest.tar.gz", "sha256": "A" * 64}},
             {"guest_bundle": {"url": "https://example.com/guest.tar.gz"}},
+            {"guest_bundle": {"release": "latest"}},
+            {"guest_bundle": {"release": "guest-v1.0.0/../x"}},
+            {"guest_bundle": {"release": "newest", "url": "https://example.com/guest.tar.gz"}},
             {"disks": {"bootstrap": {"size_gib": 0, "offer_id": 1}}},
         ]
         for changes in cases:
@@ -78,6 +83,65 @@ class RequestTests(unittest.TestCase):
                 request.update(changes)
                 with self.assertRaises(haven.ControllerError):
                     haven.validate_request(request)
+
+
+class GuestReleaseTests(unittest.TestCase):
+    ARCHIVE = b"bundle"
+
+    def fetcher(self, releases=(), checksum=None):
+        digest = hashlib.sha256(self.ARCHIVE).hexdigest()
+        checksum = f"{digest}  haven-guest.tar.gz\n" if checksum is None else checksum
+        def fetch(url, limit):
+            if url == common.GUEST_RELEASES:
+                return json.dumps(list(releases)).encode()
+            if url.endswith(".sha256"):
+                return checksum.encode()
+            return self.ARCHIVE
+        return fetch, digest
+
+    def test_newest_resolves_to_latest_published_guest_release(self):
+        releases = [
+            {"tag_name": "guest-v0.1.0-pilot.19", "draft": False, "published_at": "2026-12-20T00:00:00Z"},
+            {"tag_name": "guest-v0.1.0-pilot.20", "draft": False, "published_at": "2026-12-21T00:00:00Z"},
+            {"tag_name": "guest-v0.1.0-pilot.21", "draft": True, "published_at": "2026-12-22T00:00:00Z"},
+            {"tag_name": "other-v9", "draft": False, "published_at": "2026-12-23T00:00:00Z"},
+        ]
+        fetch, digest = self.fetcher(releases)
+        with patch.object(common, "github_fetch", side_effect=fetch) as fetched:
+            tag, bundle = haven.resolve_bundle({"release": "newest"})
+        self.assertEqual(tag, "guest-v0.1.0-pilot.20")
+        url = "https://github.com/RoundishLeech/Haven/releases/download/guest-v0.1.0-pilot.20/haven-guest.tar.gz"
+        self.assertEqual(bundle, {"url": url, "sha256": digest})
+        self.assertIn(url, [call.args[0] for call in fetched.call_args_list])
+
+    def test_bundle_not_matching_release_checksum_is_rejected(self):
+        fetch, _ = self.fetcher(checksum="f" * 64 + "  haven-guest.tar.gz\n")
+        with patch.object(common, "github_fetch", side_effect=fetch):
+            with self.assertRaisesRegex(haven.ControllerError, "does not match"):
+                haven.resolve_bundle({"release": "guest-v0.1.0-pilot.20"})
+
+    def test_unresolved_release_cannot_build_user_data(self):
+        request = copy.deepcopy(REQUEST)
+        request["guest_bundle"] = {"release": "newest"}
+        with self.assertRaisesRegex(haven.ControllerError, "must be resolved"):
+            haven.first_boot_user_data(request)
+
+    def test_guest_release_option_resolves_before_credentials_and_only_for_create(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "request.json"
+            request = copy.deepcopy(REQUEST)
+            del request["guest_bundle"]
+            path.write_text(json.dumps(request))
+            fetch, _ = self.fetcher(checksum="bad")
+            with patch.object(common, "github_fetch", side_effect=fetch) as fetched, \
+                    patch.object(haven, "read_env") as credentials, redirect_stderr(io.StringIO()) as error:
+                self.assertEqual(haven.main(["create", str(path), "--env-file", ".env", "--hostname", "haven1",
+                                             "--authorize-create", "--guest-release", "guest-v0.1.0-pilot.20"]), 1)
+                self.assertEqual(haven.main(["validate", str(path), "--guest-release", "newest"]), 1)
+            self.assertIn("invalid .sha256", error.getvalue())
+            self.assertIn("only valid for create", error.getvalue())
+            self.assertEqual(fetched.call_count, 1)
+            credentials.assert_not_called()
 
 
 class GuestProbeTests(unittest.TestCase):
