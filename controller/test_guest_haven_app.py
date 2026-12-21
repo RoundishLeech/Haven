@@ -69,6 +69,8 @@ class HavenAppTests(unittest.TestCase):
         dockerfile = (guest / "apps/vscode/Dockerfile").read_text()
         self.assertRegex(dockerfile, r"FROM docker\.io/codercom/code-server:\S+@sha256:[0-9a-f]{64}\n")
         self.assertIn("rm -f /etc/sudoers.d/nopasswd", dockerfile)
+        self.assertIn('ENTRYPOINT ["dumb-init", "/usr/bin/ssh-agent", "/usr/bin/code-server"]', dockerfile)
+        self.assertIn("'StrictHostKeyChecking yes\\n' > /etc/ssh/ssh_config.d/00-haven.conf", dockerfile)
         self.assertIn("image: haven-app-vscode:local", compose)
         self.assertIn("pull_policy: never", compose)
         self.assertIn('"--auth", "none"', compose)

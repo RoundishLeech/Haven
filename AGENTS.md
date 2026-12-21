@@ -18,3 +18,8 @@
 - Publish guest releases only from a clean, up-to-date `main` with `tools/publish-release.py`.
 - Close a feature issue only after it has been verified on a live pilot Haven. Until then, documentation must state that the behaviour has not been verified on a live system.
 - Follow the skills in `.github/skills/`: `haven-feature` for any change, `haven-app` when adding or changing an optional app, and `haven-release` for publishing and live verification.
+
+## SSH to Havens
+
+- The owner sets up SSH access to a new or rebuilt Haven. Before connecting, the owner verifies the host key through the provider's authenticated console, adds it to `known_hosts` and loads the private key with `ssh-add`.
+- If you are asked to connect and the host key is unknown or changed, or the agent has no key loaded (`ssh-add -l`), stop and ask the owner to complete these steps. Do not disable or weaken host-key checking (`StrictHostKeyChecking`, `UserKnownHostsFile=/dev/null`), trust a key from `ssh-keyscan` or a first connection, remove `known_hosts` entries, or create, read, copy, load or unlock private keys or passphrases.
