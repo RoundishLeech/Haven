@@ -76,26 +76,29 @@ class FirstRunSetupTests(unittest.TestCase):
         self.assertEqual(calls[2].args, ("systemctl", "enable", "--now", "systemd-timesyncd.service"))
         self.assertIn("ufw", calls[1].args)
 
-    def test_security_tools_use_pinned_signed_falco_and_require_clean_start(self):
+    def test_security_tools_use_pinned_signed_falco_and_warn_if_it_fails(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "scripts").mkdir()
             (root / "scripts" / setup.FALCO_KEY).write_text("KEY\n", encoding="ascii")
-            for state, restarts in (("active", "0"), ("activating", "1")):
+            cases = (("active", "0", 0, False), ("activating", "1", 0, True), ("failed", "0", 1, True))
+            for state, restarts, start_code, warns in cases:
                 for name in ("keyrings", "sources"):
                     shutil.rmtree(root / name, ignore_errors=True)
-                with self.subTest(state=state), \
+                with self.subTest(state=state, start_code=start_code), \
                         patch.object(setup, "SCRIPTS", root / "scripts"), \
                         patch.object(setup, "KEYRINGS", root / "keyrings"), \
                         patch.object(setup, "APT_SOURCES", root / "sources"), \
                         patch.object(setup.time, "sleep"), \
+                        patch.object(setup.subprocess, "run",
+                                     return_value=SimpleNamespace(returncode=start_code)) as start, \
+                        patch("sys.stderr", new_callable=io.StringIO) as stderr, \
                         patch.object(setup, "run",
                                      return_value=SimpleNamespace(stdout=f"{state}\n{restarts}\n")) as run:
-                    if state == "active":
-                        setup.install_security_tools()
-                    else:
-                        with self.assertRaisesRegex(RuntimeError, "Falco"):
-                            setup.install_security_tools()
+                    setup.install_security_tools()
+                    self.assertEqual("WARNING: Falco" in stderr.getvalue(), warns)
+                    start.assert_called_once_with(
+                        ("systemctl", "enable", "--now", "falco-modern-bpf.service"), check=False)
                     install = next(call for call in run.call_args_list if "install" in call.args)
                     self.assertIn(f"falco={setup.FALCO_VERSION}", install.args)
                     self.assertIn("clamav-freshclam", install.args)

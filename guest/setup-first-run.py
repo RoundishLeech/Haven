@@ -413,13 +413,18 @@ def install_security_tools():
     run("apt-get", "-o", "APT::Update::Error-Mode=any", "update", env=env)
     run("apt-get", "-o", "DPkg::Lock::Timeout=600", "install", "-y", "--no-install-recommends",
         "clamav", "clamav-freshclam", f"falco={FALCO_VERSION}", env=env)
-    run("systemctl", "enable", "--now", "clamav-freshclam.service", "falco-modern-bpf.service")
+    run("systemctl", "enable", "--now", "clamav-freshclam.service")
+    # Falco only alerts, so a kernel it cannot monitor must not stop the Haven from being set up.
+    started = subprocess.run(("systemctl", "enable", "--now", "falco-modern-bpf.service"),
+                             check=False).returncode == 0
     # A failing probe makes the unit restart after 15 seconds, so check after that window.
     time.sleep(20)
     status = run("systemctl", "show", "-p", "ActiveState", "-p", "NRestarts", "--value",
                  "falco-modern-bpf.service", capture=True).stdout.split()
-    if status != ["active", "0"]:
-        raise RuntimeError(f"Falco runtime monitoring did not start cleanly: {status}")
+    if not started or status != ["active", "0"]:
+        print(f"WARNING: Falco runtime monitoring did not start cleanly ({' '.join(status)}); "
+              "setup continues without it. See journalctl -u falco-modern-bpf.service.",
+              file=sys.stderr, flush=True)
 
 
 def configure_firewall():
