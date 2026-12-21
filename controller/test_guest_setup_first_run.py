@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import DEFAULT, patch
 from contextlib import redirect_stdout
 
 
@@ -143,6 +143,23 @@ class FirstRunSetupTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "not active"):
                 setup.configure_firewall()
 
+    def test_ssh_disables_password_login_and_verifies_effective_config(self):
+        effective = "port 22\npasswordauthentication no\nkbdinteractiveauthentication no\n"
+        with tempfile.TemporaryDirectory() as directory:
+            drop_in = Path(directory) / "sshd_config.d/00-haven.conf"
+            drop_in.parent.mkdir()
+            drop_in.write_text("PasswordAuthentication yes\n")
+            with patch.object(setup, "SSHD_DROP_IN", drop_in), \
+                    patch.object(setup, "run", return_value=SimpleNamespace(stdout=effective)) as run:
+                setup.configure_ssh()
+            self.assertEqual(drop_in.read_text(), "PasswordAuthentication no\nKbdInteractiveAuthentication no\n")
+            self.assertEqual([call.args for call in run.call_args_list],
+                             [("sshd", "-t"), ("systemctl", "reload", "ssh.service"), ("sshd", "-T")])
+            with patch.object(setup, "SSHD_DROP_IN", drop_in), \
+                    patch.object(setup, "run", return_value=SimpleNamespace(stdout="passwordauthentication yes\n")):
+                with self.assertRaisesRegex(RuntimeError, "still enabled"):
+                    setup.configure_ssh()
+
     def test_prepare_app_storage_grants_hermes_read_only_file_acls(self):
         uids = {"haven-filestash": 61201, "haven-immich": 61202,
                 "haven-openwebui": 61203, "haven-hermes": 61204}
@@ -223,7 +240,7 @@ class FirstRunSetupTests(unittest.TestCase):
                     patch.object(setup, "install_security_tools"), \
                     patch.object(setup, "prepare_app_storage") as prepare_storage, \
                     patch.object(setup, "wait_for_clock"), \
-                    patch.object(setup, "configure_firewall") as firewall, \
+                    patch.multiple(setup, configure_ssh=DEFAULT, configure_firewall=DEFAULT) as host, \
                     patch.object(setup, "public_ipv4", return_value="8.8.8.8"), \
                     patch.object(setup, "configure_dns") as configure, \
                     patch.object(setup, "wait_for_dns") as wait, \
@@ -234,7 +251,8 @@ class FirstRunSetupTests(unittest.TestCase):
                     patch.object(setup, "run") as run:
                 setup.setup()
             prepare_storage.assert_called_once()
-            firewall.assert_called_once()
+            host["configure_ssh"].assert_called_once()
+            host["configure_firewall"].assert_called_once()
             configure.assert_called_once_with("example.hvn.nz", "8.8.8.8")
             wait.assert_called_once_with("example.hvn.nz", "8.8.8.8")
             certbot.assert_called_once()
@@ -277,6 +295,7 @@ class FirstRunSetupTests(unittest.TestCase):
                     patch.object(setup, "install_security_tools"), \
                     patch.object(setup, "prepare_app_storage"), \
                     patch.object(setup, "wait_for_clock"), patch.object(setup, "configure_firewall"), \
+                    patch.object(setup, "configure_ssh"), \
                     patch.object(setup, "public_ipv4", return_value="8.8.8.8"), \
                     patch.object(setup, "configure_dns"), \
                     patch.object(setup, "wait_for_dns", side_effect=RuntimeError("DNS failure")), \

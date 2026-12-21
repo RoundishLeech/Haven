@@ -16,15 +16,6 @@ REQUEST = json.loads((Path(__file__).parent / "example-vultr-request.json").read
 INSTANCE = "11111111-1111-4111-8111-111111111111"
 BLOCKS = ["22222222-2222-4222-8222-222222222222", "33333333-3333-4333-8333-333333333333"]
 KEY = REQUEST["sshkey_ids"][0]
-GROUP = REQUEST["firewall_group_id"]
-
-
-def public_rules():
-    return [{"ip_type": "v4", "action": "accept", "protocol": protocol, "port": port,
-             "subnet": "0.0.0.0", "subnet_size": 0, "source": ""}
-            for protocol, port in sorted(vultr.PUBLIC_PORTS)] + [
-        {"ip_type": "v4", "action": "accept", "protocol": "tcp", "port": "22",
-         "subnet": "203.0.113.7", "subnet_size": 32, "source": ""}]
 
 
 class FakeVultr:
@@ -33,7 +24,6 @@ class FakeVultr:
         self.regions = [{"id": "syd", "options": ["block_storage_high_perf"]}]
         self.available = ["vhp-4c-8gb-amd"]
         self.os = [{"id": 2625, "name": "Debian 13 x64 (trixie)", "family": "debian"}]
-        self.rules = public_rules()
         self.instances = []
         self.blocks = []
         self.fail = {}
@@ -45,7 +35,7 @@ class FakeVultr:
     def list_all(self, path, key):
         return copy.deepcopy({
             "/regions": self.regions, "/os": self.os, "/instances": self.instances,
-            "/blocks": self.blocks, f"/firewalls/{GROUP}/rules": self.rules,
+            "/blocks": self.blocks,
         }[path])
 
     def call(self, method, path, query=None, payload=None, expected=(200,)):
@@ -56,8 +46,6 @@ class FakeVultr:
         kind, identifier = path.strip("/").split("/")
         if kind == "ssh-keys":
             return {"id": identifier if identifier == KEY else "other"}
-        if kind == "firewalls":
-            return {"id": identifier if identifier == GROUP else "other"}
         items = self.instances if kind == "instances" else self.blocks
         return copy.deepcopy(next(item for item in items if item["id"] == identifier))
 
@@ -140,7 +128,7 @@ class RequestTests(unittest.TestCase):
         cases = [
             {"provider": "aws"}, {"project_id": 1}, {"api_key": "secret"}, {"region": "SYD"},
             {"os_id": "2625"}, {"sshkey_ids": []}, {"sshkey_ids": [KEY, KEY]}, {"sshkey_ids": [1]},
-            {"firewall_group_id": "not-a-uuid"},
+            {"firewall_group_id": "00000000-0000-0000-0000-000000000000"},
             {"disks": {"bootstrap": {"size_gb": 50, "block_type": "high_perf"}}},
             {"disks": {"bootstrap": {"size_gb": 50, "block_type": "high_perf", "offer_id": 1},
                        "sacred": {"size_gb": 20, "block_type": "high_perf"}}},
@@ -179,23 +167,11 @@ class PreflightTests(Base):
     def test_valid_configuration(self):
         vultr.preflight(REQUEST, self.client)
 
-    def test_accepts_live_api_any_source_and_rejects_public_ssh(self):
-        for rule in self.client.rules[:-1]:
-            rule["source"] = "0.0.0.0/0"
-        vultr.preflight(REQUEST, self.client)
-        self.client.rules.append({"ip_type": "v4", "action": "accept", "protocol": "tcp", "port": "22",
-                                  "subnet": "0.0.0.0", "subnet_size": 0, "source": "0.0.0.0/0"})
-        with self.assertRaisesRegex(haven.ControllerError, "tcp 22"):
-            vultr.preflight(REQUEST, self.client)
-
     def test_rejects_incompatible_account_or_catalog(self):
         for change in (
             lambda c: c.regions[0].update(options=["block_storage_storage_opt"]),
             lambda c: setattr(c, "available", ["vc2-4c-8gb"]),
             lambda c: c.os[0].update(name="Debian 12 x64 (bookworm)"),
-            lambda c: c.rules.append({"ip_type": "v4", "action": "accept", "protocol": "tcp", "port": "22",
-                                      "subnet": "0.0.0.0", "subnet_size": 0, "source": ""}),
-            lambda c: c.rules.pop(0),
         ):
             with self.subTest(change=change):
                 client = FakeVultr()
@@ -232,9 +208,9 @@ class ClientTests(unittest.TestCase):
         payload = json.loads(sent.data)
         self.assertEqual(sent.full_url, "https://api.vultr.com/v2/instances")
         self.assertEqual(base64.b64decode(payload["user_data"]).decode(), user_data)
-        self.assertEqual((payload["label"], payload["sshkey_id"], payload["firewall_group_id"],
-                          payload["enable_ipv6"], payload["backups"]),
-                         (REQUEST["hostname"], [KEY], GROUP, False, "disabled"))
+        self.assertEqual((payload["label"], payload["sshkey_id"], payload["enable_ipv6"], payload["backups"]),
+                         (REQUEST["hostname"], [KEY], False, "disabled"))
+        self.assertNotIn("firewall_group_id", payload)
         self.assertNotIn("vultr-key", sent.data.decode())
         error = urllib.error.HTTPError(vultr.API, 400, "Bad", {}, io.BytesIO(b'{"error":"bad vultr-key"}'))
         with patch.object(client.opener, "open", side_effect=error):

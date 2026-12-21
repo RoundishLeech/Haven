@@ -374,6 +374,7 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(config["runcmd"], [
             ["/usr/bin/python3", "/usr/local/sbin/haven-bootstrap.py"]
         ])
+        self.assertIs(config["ssh_pwauth"], False)
         self.assertLess(len(user_data.encode("utf-8")), 16384)
         self.assertNotIn("VOYAGER_API_TOKEN", user_data)
         self.assertNotIn((guest / "setup-first-run.py").read_text(), user_data)

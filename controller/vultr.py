@@ -16,14 +16,13 @@ from common import (ControllerError, NoRedirect, dns_label, exact_fields, first_
 
 API = "https://api.vultr.com/v2"
 FIELDS = ("version", "provider", "hostname", "region", "plan", "os_id",
-          "sshkey_ids", "firewall_group_id", "disks")
+          "sshkey_ids", "disks")
 ROLES = ("bootstrap", "sacred")
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 SLUG = r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?"
 # Vultr exposes an attached volume at /dev/disk/by-id/virtio-<mount_id>; virtio serials are at most 20 bytes.
 MOUNT_ID = r"[A-Za-z0-9][A-Za-z0-9-]{0,19}"
 BLOCK_SIZES = {"high_perf": (10, 10000), "storage_opt": (40, 40000)}
-PUBLIC_PORTS = {("udp", "53"), ("tcp", "53"), ("tcp", "80"), ("tcp", "443")}
 DNS_CACHE_WAIT = DNS_TTL + 30
 
 
@@ -38,6 +37,9 @@ def uuid(value, name):
 
 
 def validate_request(value):
+    if isinstance(value, dict) and "firewall_group_id" in value:
+        raise ControllerError("firewall_group_id is no longer supported: Vultr instances are created without "
+                              "a firewall group and rely on the guest firewall; remove it from the request")
     validate_common(value, FIELDS)
     for field in ("region", "plan"):
         if not isinstance(value[field], str) or not re.fullmatch(SLUG, value[field]):
@@ -50,7 +52,6 @@ def validate_request(value):
         uuid(key, "SSH key ID")
     if len(set(keys)) != len(keys):
         raise ControllerError("sshkey_ids must not contain duplicates")
-    uuid(value["firewall_group_id"], "firewall_group_id")
     exact_fields(value["disks"], ROLES, "disks")
     for role, disk in value["disks"].items():
         exact_fields(disk, ("size_gb", "block_type"), f"disks.{role}")
@@ -159,7 +160,7 @@ class VultrClient:
         data = self.call("POST", "/instances", payload={
             "region": request["region"], "plan": request["plan"], "os_id": request["os_id"],
             "label": request["hostname"], "hostname": request["hostname"],
-            "sshkey_id": request["sshkey_ids"], "firewall_group_id": request["firewall_group_id"],
+            "sshkey_id": request["sshkey_ids"],
             "user_data": base64.b64encode(user_data.encode("utf-8")).decode("ascii"),
             "enable_ipv6": False, "backups": "disabled", "ddos_protection": False,
             "activation_email": False, "tags": ["haven-pilot"],
@@ -186,31 +187,6 @@ def unique(items, identifier, kind):
     return matches[0]
 
 
-def check_firewall(rules):
-    required = set()
-    for rule in rules:
-        if not isinstance(rule, dict):
-            raise ControllerError("Vultr returned invalid firewall rules")
-        if rule.get("action", "accept") != "accept":
-            continue
-        # The live API reports "anywhere" rules with source "0.0.0.0/0" rather than "".
-        public = (rule.get("source") in (None, "", "0.0.0.0/0", "::/0") and rule.get("subnet_size") == 0)
-        if not public:
-            continue
-        key = (rule.get("protocol"), str(rule.get("port", "")))
-        if key in PUBLIC_PORTS:
-            if rule.get("ip_type") == "v4":
-                required.add(key)
-        elif rule.get("protocol") != "icmp":
-            raise ControllerError(
-                f"firewall group allows {rule.get('protocol')} {rule.get('port')} from any address; "
-                "restrict it to the operator's address or remove it")
-    missing = sorted(PUBLIC_PORTS - required)
-    if missing:
-        raise ControllerError("firewall group must allow inbound IPv4 from any address for "
-                              + ", ".join(f"{protocol} {port}" for protocol, port in missing))
-
-
 def preflight(request, client):
     region = unique(client.list_all("/regions", "regions"), request["region"], "region")
     options = region.get("options")
@@ -230,10 +206,6 @@ def preflight(request, client):
     for key in request["sshkey_ids"]:
         if client.get(f"/ssh-keys/{key}", "ssh_key").get("id") != key:
             raise ControllerError(f"SSH key {key} not found in Vultr")
-    group = request["firewall_group_id"]
-    if client.get(f"/firewalls/{group}", "firewall_group").get("id") != group:
-        raise ControllerError(f"firewall group {group} not found in Vultr")
-    check_firewall(client.list_all(f"/firewalls/{group}/rules", "firewall_rules"))
 
 
 def inventory(request, client):
