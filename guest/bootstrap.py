@@ -23,7 +23,8 @@ UNIT = Path("/etc/systemd/system/haven-first-boot.service")
 # Must match guest/init-storage.py PROVIDER_LINK.
 PROVIDER_LINK = r"/dev/disk/by-id/virtio-[A-Za-z0-9][A-Za-z0-9-]{0,19}"
 REQUIRED = {"init-storage.py", "setup-runtime.py", "setup-first-run.py",
-            "first-run.py", "haven-app.py", "haven-install.py", "haven-first-boot.service"}
+            "first-run.py", "haven-app.py", "haven-install.py", "haven-first-boot.service",
+            "falcosecurity-B35B1B1F.asc"}
 
 
 def https_url(url):

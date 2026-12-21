@@ -76,6 +76,57 @@ class FirstRunSetupTests(unittest.TestCase):
         self.assertEqual(calls[2].args, ("systemctl", "enable", "--now", "systemd-timesyncd.service"))
         self.assertIn("ufw", calls[1].args)
 
+    def test_security_tools_use_pinned_signed_falco_and_warn_if_it_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "scripts").mkdir()
+            (root / "scripts" / setup.FALCO_KEY).write_text("KEY\n", encoding="ascii")
+            cases = (("active", "0", 0, False), ("activating", "1", 0, True), ("failed", "0", 1, True))
+            for state, restarts, start_code, warns in cases:
+                for name in ("keyrings", "sources"):
+                    shutil.rmtree(root / name, ignore_errors=True)
+                with self.subTest(state=state, start_code=start_code), \
+                        patch.object(setup, "SCRIPTS", root / "scripts"), \
+                        patch.object(setup, "KEYRINGS", root / "keyrings"), \
+                        patch.object(setup, "APT_SOURCES", root / "sources"), \
+                        patch.object(setup.time, "sleep"), \
+                        patch.object(setup.subprocess, "run",
+                                     return_value=SimpleNamespace(returncode=start_code)) as start, \
+                        patch("sys.stderr", new_callable=io.StringIO) as stderr, \
+                        patch.object(setup, "run",
+                                     return_value=SimpleNamespace(stdout=f"{state}\n{restarts}\n")) as run:
+                    setup.install_security_tools()
+                    self.assertEqual("WARNING: Falco" in stderr.getvalue(), warns)
+                    start.assert_called_once_with(
+                        ("systemctl", "enable", "--now", "falco-modern-bpf.service"), check=False)
+                    install = next(call for call in run.call_args_list if "install" in call.args)
+                    self.assertIn(f"falco={setup.FALCO_VERSION}", install.args)
+                    self.assertIn("clamav-freshclam", install.args)
+                    env = install.kwargs["env"]
+                    self.assertEqual((env["FALCO_DRIVER_CHOICE"], env["FALCOCTL_ENABLED"]),
+                                     ("modern_ebpf", "no"))
+                    self.assertEqual((root / "keyrings" / setup.FALCO_KEY).read_text(), "KEY\n")
+                    self.assertIn(f"Signed-By: {root / 'keyrings' / setup.FALCO_KEY}\n",
+                                  (root / "sources/falcosecurity.sources").read_text())
+
+    def test_malware_scan_is_unprivileged_offline_and_read_only(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(setup, "SYSTEMD", Path(directory)):
+            setup.unit_files()
+            unit = (Path(directory) / "haven-malware-scan.service").read_text()
+            timer = (Path(directory) / "haven-malware-scan.timer").read_text()
+        lines = set(unit.splitlines())
+        self.assertIn("ExecStart=/usr/bin/clamscan --recursive --infected --cross-fs=no "
+                      "/srv/haven/bootstrap /srv/haven/sacred", lines)
+        for line in ("User=clamav", "CapabilityBoundingSet=CAP_DAC_READ_SEARCH",
+                     "AmbientCapabilities=CAP_DAC_READ_SEARCH", "ProtectSystem=strict",
+                     "PrivateNetwork=yes", "NoNewPrivileges=yes",
+                     "ExecStartPre=+/usr/bin/python3 /usr/local/lib/haven/setup-runtime.py --verify-mount",
+                     "ExecStartPre=+/usr/bin/python3 /usr/local/lib/haven/setup-runtime.py "
+                     "--verify-sacred-mount"):
+            self.assertIn(line, lines)
+        self.assertIn("OnCalendar=*-*-* 02:30:00", timer)
+
     def test_firewall_replaces_image_rules_and_allows_only_haven_ipv4_ports(self):
         with patch.object(setup, "run", return_value=SimpleNamespace(stdout="Status: active\n")) as run:
             setup.configure_firewall()
@@ -169,6 +220,7 @@ class FirstRunSetupTests(unittest.TestCase):
                     patch.object(setup, "SCRIPTS", root / "scripts"), \
                     patch.object(setup, "HAVEN_APP_LINK", root / "sbin/haven-app"), \
                     patch.object(setup, "verify_disks"), patch.object(setup, "install_packages"), \
+                    patch.object(setup, "install_security_tools"), \
                     patch.object(setup, "prepare_app_storage") as prepare_storage, \
                     patch.object(setup, "wait_for_clock"), \
                     patch.object(setup, "configure_firewall") as firewall, \
@@ -212,6 +264,8 @@ class FirstRunSetupTests(unittest.TestCase):
             nginx_create = next(i for i, call in enumerate(run.call_args_list)
                                 if "create" in call.args and "haven-nginx" in call.args)
             self.assertLess(socket_start, nginx_create)
+            self.assertIn(unittest.mock.call("systemctl", "enable", "--now", "haven-malware-scan.timer"),
+                          run.call_args_list)
 
     def test_dns_failure_does_not_request_certificate_or_create_services(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -220,6 +274,7 @@ class FirstRunSetupTests(unittest.TestCase):
             with patch.object(setup, "BASE", root / "bootstrap"), \
                     patch.object(setup, "STATE", root / "os-state"), \
                     patch.object(setup, "verify_disks"), patch.object(setup, "install_packages"), \
+                    patch.object(setup, "install_security_tools"), \
                     patch.object(setup, "prepare_app_storage"), \
                     patch.object(setup, "wait_for_clock"), patch.object(setup, "configure_firewall"), \
                     patch.object(setup, "public_ipv4", return_value="8.8.8.8"), \
