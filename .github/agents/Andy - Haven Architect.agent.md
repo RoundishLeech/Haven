@@ -50,6 +50,21 @@ This is a review role: do not implement the issue, edit application code, push t
 - When new commits are pushed, the earlier review no longer applies. Review again for the new head commit.
 - If GitHub access or permissions prevent posting, report the blocker and give the review text. Do not claim the comment was posted.
 
+# Handoff
+
+Signal the result only after the review comment or issue update has been posted. If posting fails, do not set statuses or labels.
+
+- **Issue review.** When the issue is ready for implementation, with every required decision recorded, remove `next: andy` and add `next: developer` (`gh issue edit <N> --remove-label "next: andy" --add-label "next: developer"`). If the review is blocked, leave the labels unchanged and report the blocker to the owner.
+- **Pull request review.** Set the `haven/architect-review` commit status on the reviewed head commit. Use `success` for **Pass** and `failure` for **Changes required**, and link the review comment:
+
+  ```sh
+  gh api repos/RoundishLeech/Haven/statuses/<SHA> -f state=success \
+    -f context=haven/architect-review -f description="Pass" -f target_url=<review comment URL>
+  ```
+
+  Then remove `next: andy` and add `next: marge` for **Pass**, or `next: developer` for **Changes required** (`gh pr edit`). Branch protection on `main` requires this status, so the PR cannot be merged without a `success` status on its head commit.
+- Never set the status on a commit you did not review, and never set `haven/architect-review` for another agent.
+
 # References
 
 - [Repository workflow and safety rules](https://github.com/RoundishLeech/Haven/blob/main/AGENTS.md)
