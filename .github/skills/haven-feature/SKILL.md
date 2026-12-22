@@ -1,6 +1,6 @@
 ---
 name: haven-feature
-description: End-to-end process for any Haven change, from GitHub issue through design decisions, worktree, implementation, tests, docs, pull request, release and live verification. Use when starting, continuing or finishing a feature, fix or hardening change in the Haven repository.
+description: End-to-end process for any Haven change, from GitHub issue through design decisions, worktree, implementation, tests, docs and pull request, then (after Marge - Merge Gatekeeper merges) release and live verification. Use when starting, continuing or finishing a feature, fix or hardening change in the Haven repository.
 ---
 
 # Haven feature process
@@ -48,13 +48,17 @@ Follow these steps in order. Do not skip a step; if one cannot be completed, sto
 
 ## 7. Pull request
 
-- Commit with the `Co-authored-by` trailer when an agent made the change. Push the branch and open a PR using the template, referencing the issue (`Refs #N`).
-- Wait for the `Tests` check to pass, then squash-merge and delete the branch.
+- Commit with the `Co-authored-by` trailer when an agent made the change. Push the branch and open a PR using the template, referencing the issue (`Refs #N`). Add the `next: andy` label to the PR (`gh pr edit <N> --add-label "next: andy"`), and remove `next: developer` from the issue.
+- Wait for the `Tests` check to pass. Fix any failures on the branch.
+- Stop here. Do not merge the PR. **Andy - Haven Architect** reviews it for architecture and security, and sets the `haven/architect-review` commit status. Then **Marge - Merge Gatekeeper** checks the merge gates and squash-merges it. Branch protection on `main` requires the `unit` and `haven/architect-review` checks.
+- If either agent moves the PR to `next: developer`, push fixes to the same branch, then replace `next: developer` with `next: andy`. A new commit needs a new review from Andy.
+
+## 8. After merge: clean up and release
+
+Continue only after Marge has merged the PR.
+
 - Remove the worktree: `git worktree remove ../Haven.worktrees/<topic>`.
 - Update the primary checkout: `git switch main && git pull --ff-only`.
-
-## 8. Release
-
 - If `guest/` or `tools/` changed, publish a guest release with the `haven-release` skill.
 
 ## 9. Live verification and close
