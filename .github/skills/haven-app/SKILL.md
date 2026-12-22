@@ -12,6 +12,7 @@ Read `guest/haven-app.py` and the most similar existing app in `guest/apps/` fir
 - Use the latest stable release unless the owner decides otherwise. Read its release notes and the configuration source, not only third-party guides.
 - Confirm which paths are unauthenticated, which clients (browser extension, desktop, mobile) call which paths, and whether the image runs as an arbitrary non-root UID.
 - Ask the owner about hostname, sign-up, sharing and other behaviour choices.
+- Use the app as upstream designed it. Haven adds no runtime wrappers or glue between apps (see "Optional pilot apps" in `docs/architecture.md`). If the app lacks a function, another app provides it; configure the app only through its own configuration, API or admin tooling at install.
 
 ## Recipe (`guest/apps/<app>/recipe.json`)
 
