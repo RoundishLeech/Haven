@@ -1845,7 +1845,8 @@ def seed_demo():
 
 
 def bootstrap_module():
-    candidates = (Path(__file__).with_name("bootstrap.py"), SCRIPTS / "haven-bootstrap.py")
+    # /usr/local/sbin/haven-app is a symbolic link, so look beside the file it points to.
+    candidates = (Path(__file__).resolve().with_name("bootstrap.py"), SCRIPTS / "haven-bootstrap.py")
     bootstrap = next((path for path in candidates if path.is_file()), None)
     if bootstrap is None:
         raise AppError("Haven bootstrap helper is missing")

@@ -169,6 +169,19 @@ class HavenAppTests(unittest.TestCase):
             module = haven_app.bootstrap_module()
         self.assertTrue(callable(module.download))
 
+    def test_bootstrap_module_is_found_when_run_through_a_symbolic_link(self):
+        scripts = self.root / "lib"
+        scripts.mkdir()
+        shutil.copyfile(guest / "bootstrap.py", scripts / "bootstrap.py")
+        (scripts / "haven-app.py").touch()
+        link = self.root / "sbin/haven-app"
+        link.parent.mkdir()
+        link.symlink_to(scripts / "haven-app.py")
+        with patch.object(haven_app, "SCRIPTS", self.root / "missing"), \
+                patch.object(haven_app, "__file__", str(link)):
+            module = haven_app.bootstrap_module()
+        self.assertTrue(callable(module.download))
+
     def test_replace_code_installs_bootstrap_module_with_app(self):
         source = self.root / "release"
         (source / "apps").mkdir(parents=True)
