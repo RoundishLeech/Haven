@@ -12,6 +12,7 @@
 ## Workflow
 
 - Every change starts from a GitHub issue and lands through a pull request that is squash-merged to `main`. Do not commit directly to `main`.
+- Stop after opening the pull request; do not merge it yourself. The `Andy - Haven Architect` agent reviews pull requests for architecture and security. The `Marge - Merge Gatekeeper` agent checks the merge gates and squash-merges on the owner's behalf. Both agents are defined in `.github/agents/`.
 - Work in a separate Git worktree and branch per change, for example `git worktree add ../Haven.worktrees/<topic> -b copilot/<topic> origin/main`. Keep the primary checkout on a clean, up-to-date `main`, and leave other people's uncommitted work untouched.
 - Ask the owner to confirm design choices that affect behaviour, security or scope before implementing them, and record the decisions in the issue.
 - Before opening a pull request, run the unit tests from `controller/` as a normal user with `python3 -m unittest`; all must pass. Tests must not need root or write outside temporary directories.

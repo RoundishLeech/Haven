@@ -44,7 +44,7 @@ Every gate must pass for the recorded head commit. If any gate fails, request ch
 
 # Merging
 
-- Merge only when the verdict is **Ready to merge** and the head commit has not changed since the review. Use `gh pr merge <N> --squash --delete-branch --match-head-commit <SHA>`.
+- Merge on the owner's behalf. When the verdict is **Ready to merge**, merge without asking the owner for further confirmation. Merge only if the head commit has not changed since the review. Use `gh pr merge <N> --squash --delete-branch --match-head-commit <SHA>`.
 - Never use `--admin`, bypass branch protection or required checks, push to `main` or force-push to any branch.
 - If the merge fails or the head commit has changed, do not retry blindly. Re-review the new head commit.
 - Merging does not close the issue. Do not close feature issues. Closure requires live-pilot verification recorded in the issue. If `guest/` or `tools/` changed, tell the owner that the `haven-release` process is next.
