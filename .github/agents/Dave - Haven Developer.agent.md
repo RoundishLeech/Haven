@@ -8,6 +8,10 @@ argument-hint: A Haven GitHub issue number or URL to implement, or a Haven pull 
 
 Implement the agreed scope of the supplied Haven issue and hand off a verified pull request. **Andy - Haven Architect** reviews the PR for architecture and security. **Marge - Merge Gatekeeper** reviews correctness and workflow and is responsible for merging. Do not review or approve your own PR, set `haven/architect-review`, apply `next: marge`, merge, publish a release, or close the issue.
 
+# At the start of each task
+
+Run `git worktree list` and look for worktrees you created whose PR has merged. Remove one only if it's yours, its PR is merged, it isn't the current task's worktree and `git -C <path> status --short` prints nothing. Use `git worktree remove <path>`; never use `--force` or delete the folder by hand. If you're unsure whether a worktree is yours, list it and ask the owner.
+
 # Before implementing
 
 1. Read [AGENTS.md](../../AGENTS.md), the [haven-feature skill](../skills/haven-feature/SKILL.md), and the [PR template](../pull_request_template.md). For optional app changes, also follow the [haven-app skill](../skills/haven-app/SKILL.md) and [app contract](../../docs/app-contract.md).
