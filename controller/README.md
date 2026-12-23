@@ -116,8 +116,6 @@ Visit the reported `https://<hostname>/` URL only after checking that the browse
 
 The optional Vultr Serverless Inference key field is for an inference API key, not the Vultr account API key. FirstRun stores a supplied key in `/srv/haven/sacred/secrets/hermes/vultr-inference-api-key`, readable only by root. It does not validate the key against Vultr. `haven-app install hermes` requires the key; `haven-app install openwebui` installs Hermes first and connects Open WebUI to its API.
 
-Open WebUI also copies this key to its root-only `/srv/haven/sacred/secrets/openwebui/app.env` for push-to-talk transcription through Vultr `whisper-large-v3-turbo` and manual Read Aloud through `qwen3-tts-12hz-1.7b` (voice `aiden`). Select English in Open WebUI's audio settings; automatic playback remains off. Audio goes directly from Open WebUI to Vultr, and the Open WebUI admin audio settings expose the key to the owner. Recordings and generated speech remain in Open WebUI's audio cache under `state/openwebui/`; pruning is tracked in #138. Open WebUI's persistent configuration only seeds environment settings not already saved, so existing installs receive audio settings on recreate only if they have never saved those settings; later key changes are not propagated automatically. Audio has not yet been verified on a live Haven.
-
 The Authentik bootstrap token and a random, inaccessible default-admin password are generated in the guest before the first Authentik worker starts. The worker is replaced without those bootstrap variables before FirstRun is exposed. The token is stored in a restricted guest file until the owner is provisioned and the token revoked. The bootstrap process applies only to a new Authentik database; do not reset an existing deployment to apply it.
 
 The bootstrap disk holds ACME keys, certificates, the zone data and TSIG key, Authentik credentials and database state. The pilot zone has a single nameserver on the VM and no DNSSEC; if the VM or Knot is unavailable, the Haven's names stop resolving. Knot listens on the address found at setup and requires the bootstrap mount. Renewal requires both `haven-pilot.service` and `knot.service` to be active. Both disks are unencrypted. The renewal timer runs twice daily, reloads NGINX after a successful check and reports failures through systemd:
@@ -145,6 +143,18 @@ sudo journalctl -u haven-apps.service --no-pager
 ```
 
 For app development on a disposable pilot Haven, `sudo haven-app dev-reset` (or **Development reset** on `/install/`) deletes app data (except VS Code settings and extensions, and Vaultwarden vaults; projects are in `files/code/`) and reinstalls every app from the newest `guest-v*` GitHub release, including pre-releases. To test code, merge it and publish the release first. The reset replaces only `haven-app.py`, the app recipes and the demo pack, and deletes unchanged demo files, so changes to foundation scripts, including `haven-install.py`, still need a fresh VM. The release's own `.sha256` file checks download integrity, not authenticity. Behaviour and limitations are described under [Optional pilot apps](../docs/architecture.md#optional-pilot-apps).
+
+### Open WebUI audio on an existing install
+
+On a fresh Open WebUI v0.14.0 database, startup seeds the Vultr settings from the environment. `haven-app` puts the installer copy of the Vultr key in the root-only `/srv/haven/sacred/secrets/openwebui/app.env`, not in the Compose files. Open WebUI also stores both audio keys in its database under `state/openwebui/` on the unencrypted pilot disk and shows them to its administrator. Protect backups and other state copies as credentials, including those made before a rotation.
+
+An already-started database keeps its existing settings on recreate, even if you have never opened the Audio page. To enable audio without resetting data, sign in as the Open WebUI administrator and open **Admin Panel > Settings > Audio**:
+
+1. Set both speech-to-text and text-to-speech engines to **OpenAI**. Set both API base URLs to `https://api.vultrinference.com/v1` and enter the Vultr Serverless Inference key in both API key fields.
+2. Set the speech-to-text model to `whisper-large-v3-turbo`, the text-to-speech model to `qwen3-tts-12hz-1.7b`, and the default voice to `aiden`. Save the settings.
+3. In your personal audio settings, select English for transcription and leave automatic playback off. Use push-to-talk to transcribe a message and **Read Aloud** to hear a reply.
+
+When rotating the audio credential, update both key fields and save; changing the installer key file alone does not change the stored keys. Open WebUI sends recordings and Read Aloud text directly to Vultr and retains recordings and generated speech in its local audio cache. See [Optional pilot apps](../docs/architecture.md#optional-pilot-apps) for the pilot limitations. Audio has not yet been verified on a live Haven.
 
 `seed-demo` adds the fictional Nete Energy Co-op and Repair Café story described under [Demo data](../docs/architecture.md#demo-data). Install Mail first to also seed mail, calendar, tasks and contacts; Stalwart restarts twice while it runs. Photos go to `files/Pictures/Demo/`, which Immich reads as an external library and scans nightly. This has not yet been verified on a live Haven.
 
