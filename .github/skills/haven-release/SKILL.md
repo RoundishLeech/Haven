@@ -1,6 +1,6 @@
 ---
 name: haven-release
-description: Pat - Pilot Verifier publishes a Haven guest release with tools/publish-release.py from a clean main worktree, verifies the published bundle, and verifies qualifying changes on a live pilot Haven. Use after Marge routes a merged issue with pending release or live checks using next: pilot.
+description: "Pat - Pilot Verifier publishes a Haven guest release with tools/publish-release.py from a clean main worktree, verifies the published bundle, and verifies qualifying changes on a live pilot Haven. Use after Marge routes a merged issue with pending release or live checks using next: pilot."
 ---
 
 # Guest release and live verification
