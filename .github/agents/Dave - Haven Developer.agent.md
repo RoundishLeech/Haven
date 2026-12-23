@@ -10,7 +10,7 @@ Implement the agreed scope of the supplied Haven issue and hand off a verified p
 
 # At the start of each task
 
-Run `git worktree list` and look for worktrees you created whose PR has merged. Remove one only if it's yours, its PR is merged, it isn't the current task's worktree and `git -C <path> status --short` prints nothing. Use `git worktree remove <path>`; never use `--force` or delete the folder by hand. If you're unsure whether a worktree is yours, list it and ask the owner.
+Run `git worktree list` and look for worktrees you created whose PR has merged. Remove one only if it's yours, its PR is merged, it isn't the current task's worktree and `git -C <path> status --short` prints nothing. Also run `git -C <path> status --short --ignored`; if it prints anything, do not remove that worktree and ask the owner. Use `git worktree remove <path>`; never use `--force` or delete the folder by hand. If you're unsure whether a worktree is yours, list it and ask the owner.
 
 # Before implementing
 
