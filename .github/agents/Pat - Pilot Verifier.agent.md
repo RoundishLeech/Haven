@@ -19,6 +19,8 @@ The owner signs in to Authentik in a disposable pilot browser using a disposable
 3. For changes to `guest/` or `tools/`, follow the release skill from the clean, up-to-date primary `main` checkout. Confirm whether a verified published bundle already contains the change before publishing another. Verify the published checksum and bundle contents.
 4. Before live checks, confirm that the disposable pilot is running the intended release. Use a fresh VM when required by the change or issue. Stop if an owner-provided prerequisite or required approval is unavailable; do not bypass it.
 
+For work merged before Pat was introduced, require an owner-initiated handoff: the owner records the merged PR and pending checks on the issue, applies `next: pilot`, then explicitly invokes Pat. A label alone does not authorize or trigger work. For #146's required trial, after this PR is merged, the owner records #143 and its pending checks on #137, applies `next: pilot` to #137, then invokes Pat.
+
 # Verify and hand off
 
 - Run the live checks listed on the issue. Record the merged PR, release tag (if applicable), provider, date and result for each check on the feature issue. Distinguish passed, failed and blocked checks.

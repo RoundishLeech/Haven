@@ -9,13 +9,15 @@ description: Pat - Pilot Verifier publishes a Haven guest release with tools/pub
 
 `tools/publish-release.py` requires branch `main`, identical to `origin/main`, with nothing uncommitted under `guest/` or `tools/`. It picks the next `guest-vX.Y.Z-pilot.N` tag, builds `haven-guest.tar.gz` from Git-tracked files and publishes it with its `.sha256` file.
 
-Publish from the primary checkout, which stays on a clean `main` because all work happens in worktrees. The script's own check covers only `guest/` and `tools/`, so first confirm the whole working tree is clean: `git status --porcelain` must print nothing, including staged and untracked files. If it prints anything, stop and ask the owner to move that work to a branch; do not stash, commit or discard it, and do not switch branches or pull.
+Publish from the primary checkout, which stays on a clean `main` because all work happens in worktrees. The script's own check covers only `guest/` and `tools/`, so before switching branches or pulling, require a successful `git status --porcelain=v1 --untracked-files=all` with empty output for the whole working tree. Repeat the same check after pulling and immediately before publishing. If status fails or reports anything, stop and ask the owner to move that work to a branch; do not stash, commit or discard it, and do not switch branches or pull.
 
 ```sh
-test -z "$(git status --porcelain)" || { git status --short; exit 1; }
-git switch main
-git pull --ff-only
-test -z "$(git status --porcelain)" || { git status --short; exit 1; }
+status="$(git status --porcelain=v1 --untracked-files=all)" || { echo "Unable to verify working tree status; stopping."; exit 1; }
+test -z "$status" || { printf '%s\n' "$status"; exit 1; }
+git switch main || exit 1
+git pull --ff-only || exit 1
+status="$(git status --porcelain=v1 --untracked-files=all)" || { echo "Unable to verify working tree status; stopping."; exit 1; }
+test -z "$status" || { printf '%s\n' "$status"; exit 1; }
 python3 tools/publish-release.py
 ```
 
