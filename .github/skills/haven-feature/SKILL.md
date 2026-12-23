@@ -52,6 +52,7 @@ Follow these steps in order. Do not skip a step; if one cannot be completed, sto
 - Wait for the `Tests` check to pass. Fix any failures on the branch.
 - Stop here. Do not merge the PR. **Andy - Haven Architect** reviews it for architecture and security, and sets the `haven/architect-review` commit status. Then **Marge - Merge Gatekeeper** checks the merge gates and squash-merges it. Branch protection on `main` requires the `unit` and `haven/architect-review` checks.
 - If either agent moves the PR to `next: developer`, push fixes to the same branch, then replace `next: developer` with `next: andy`. A new commit needs a new review from Andy.
+- **Del - Delivery Manager** may review the process on owner-selected merged PRs and groom issues for process readiness. This is post-merge and does not replace Andy's or Marge's review. Only the owner applies `next: del`; do not use it to hand off work to Del.
 
 ## 8. After merge: clean up and release
 
