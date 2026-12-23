@@ -15,6 +15,13 @@ services:
       WEBUI_AUTH_TRUSTED_NAME_HEADER: X-Haven-Name
       ENABLE_SIGNUP: "false"
       ENABLE_OLLAMA_API: "false"
+      AUDIO_STT_ENGINE: openai
+      AUDIO_STT_OPENAI_API_BASE_URL: https://api.vultrinference.com/v1
+      AUDIO_STT_MODEL: whisper-large-v3-turbo
+      AUDIO_TTS_ENGINE: openai
+      AUDIO_TTS_OPENAI_API_BASE_URL: https://api.vultrinference.com/v1
+      AUDIO_TTS_MODEL: qwen3-tts-12hz-1.7b
+      AUDIO_TTS_VOICE: aiden
       OPENAI_API_BASE_URL: http://haven-app-hermes:8642/v1
       OPENAI_API_KEY: "${HERMES_API_KEY}"
       ANONYMIZED_TELEMETRY: "false"
