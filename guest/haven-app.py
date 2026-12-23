@@ -215,6 +215,15 @@ def installed():
 # Secrets, app configuration and Compose rendering
 
 
+def read_vultr_inference_api_key(path):
+    if not path.exists():
+        raise AppError("Vultr Serverless Inference API key is missing; enter it during FirstRun")
+    key = path.read_text(encoding="ascii").strip()
+    if not re.fullmatch(r"[!-~]{1,512}", key):
+        raise AppError("stored Vultr Inference API key is invalid")
+    return key
+
+
 def ensure_secrets(app):
     """Create missing generated secrets; existing secrets are preserved."""
     directory = paths(app)["secrets"]
@@ -227,12 +236,7 @@ def ensure_secrets(app):
     elif app == "hermes":
         key_file = directory / "vultr-inference-api-key"
         if "VULTR_INFERENCE_API_KEY" not in env:
-            if not key_file.exists():
-                raise AppError("Vultr Serverless Inference API key is missing; enter it during FirstRun")
-            key = key_file.read_text(encoding="ascii").strip()
-            if not re.fullmatch(r"[!-~]{1,512}", key):
-                raise AppError("stored Vultr Inference API key is invalid")
-            env["VULTR_INFERENCE_API_KEY"] = key
+            env["VULTR_INFERENCE_API_KEY"] = read_vultr_inference_api_key(key_file)
         if not re.fullmatch(r"[!-~]{1,512}", env["VULTR_INFERENCE_API_KEY"]):
             raise AppError("stored Vultr Inference API key is invalid")
         env.setdefault("API_SERVER_KEY", secrets.token_urlsafe(48))
@@ -242,6 +246,10 @@ def ensure_secrets(app):
         private.setdefault("oidc_client_id", "haven-hermes-" + secrets.token_hex(8))
     elif app == "openwebui":
         env.setdefault("WEBUI_SECRET_KEY", secrets.token_hex(32))
+        vultr_key = read_vultr_inference_api_key(
+            paths("hermes")["secrets"] / "vultr-inference-api-key")
+        env["AUDIO_STT_OPENAI_API_KEY"] = vultr_key
+        env["AUDIO_TTS_OPENAI_API_KEY"] = vultr_key
         env.pop("OPENAI_API_KEY", None)
         (directory / "openrouter-api-key").unlink(missing_ok=True)
     elif app == "immich":

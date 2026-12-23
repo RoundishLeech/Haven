@@ -151,14 +151,36 @@ class HavenAppTests(unittest.TestCase):
         (root / "secrets/openwebui/openrouter-api-key").write_text("old-openrouter-key")
         (root / "secrets/openwebui/app.env").write_text("OPENAI_API_KEY=old-openrouter-key\n")
         (root / "secrets/hermes/app.env").write_text("API_SERVER_KEY=hermes-api-test-key\n")
+        (root / "secrets/hermes/vultr-inference-api-key").write_text("vultr-test-key\n")
         user = SimpleNamespace(pw_uid=61203, pw_gid=61203)
         with patch.object(haven_app, "verify_disks"), patch.object(haven_app, "account", return_value=user):
             haven_app.prepare("openwebui", haven_app.recipe("openwebui"), "test.hvn.nz")
         compose_env = (root / "config/openwebui/compose.env").read_text()
+        compose = (root / "config/openwebui/compose.yml").read_text()
         app_env = (root / "secrets/openwebui/app.env").read_text()
+        for setting in (
+                "AUDIO_STT_ENGINE: openai",
+                "AUDIO_STT_OPENAI_API_BASE_URL: https://api.vultrinference.com/v1",
+                "AUDIO_STT_MODEL: whisper-large-v3-turbo",
+                "AUDIO_TTS_ENGINE: openai",
+                "AUDIO_TTS_OPENAI_API_BASE_URL: https://api.vultrinference.com/v1",
+                "AUDIO_TTS_MODEL: qwen3-tts-12hz-1.7b",
+                "AUDIO_TTS_VOICE: aiden"):
+            self.assertIn(setting, compose)
         self.assertIn("HERMES_API_KEY=hermes-api-test-key", compose_env)
-        self.assertNotIn("OPENAI_API_KEY", app_env)
+        self.assertNotIn("vultr-test-key", compose_env)
+        self.assertNotIn("vultr-test-key", compose)
+        self.assertIn("AUDIO_STT_OPENAI_API_KEY=vultr-test-key", app_env)
+        self.assertIn("AUDIO_TTS_OPENAI_API_KEY=vultr-test-key", app_env)
+        self.assertEqual((root / "secrets/openwebui/app.env").stat().st_mode & 0o777, 0o600)
+        self.assertNotIn("OPENAI_API_KEY", haven_app.read_env(root / "secrets/openwebui/app.env"))
         self.assertFalse((root / "secrets/openwebui/openrouter-api-key").exists())
+
+    def test_openwebui_requires_vultr_inference_key(self):
+        (self.root / "sacred/secrets/openwebui").mkdir(parents=True)
+        (self.root / "sacred/secrets/hermes").mkdir(parents=True)
+        with self.assertRaisesRegex(haven_app.AppError, "Vultr Serverless Inference API key is missing"):
+            haven_app.ensure_secrets("openwebui")
 
     def test_bootstrap_module_uses_first_run_helper_when_adjacent_file_is_missing(self):
         scripts = self.root / "sbin"
