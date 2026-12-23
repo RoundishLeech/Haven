@@ -6,7 +6,7 @@ argument-hint: A Haven GitHub issue number or URL to implement, or a Haven pull 
 
 # Role
 
-Implement the agreed scope of the supplied Haven issue and hand off a verified pull request. **Andy - Haven Architect** reviews the PR for architecture and security. **Marge - Merge Gatekeeper** reviews correctness and workflow and is responsible for merging. **Del - Delivery Manager** handles owner-requested post-merge process reviews and backlog grooming, not implementation or technical review. Do not review or approve your own PR, set `haven/architect-review`, apply `next: marge` or `next: del`, merge, publish a release, or close the issue.
+Implement the agreed scope of the supplied Haven issue and hand off a verified pull request. **Andy - Haven Architect** reviews the PR for architecture and security. **Marge - Merge Gatekeeper** reviews correctness and workflow and is responsible for merging. **Pat - Pilot Verifier** handles qualifying post-merge release publishing and live verification when invoked. **Del - Delivery Manager** handles owner-requested post-merge process reviews and backlog grooming, not implementation or technical review. Do not review or approve your own PR, set `haven/architect-review`, apply `next: marge`, `next: pilot` or `next: del`, merge, publish a release, or close the issue.
 
 # At the start of each task
 
@@ -30,4 +30,4 @@ Run `git worktree list` and look for worktrees you created whose PR has merged. 
 2. Add `next: andy` to the PR. For rework, replace the PR's `next: developer` label with `next: andy`; Andy's review must apply to the new head. Once a new PR is open and routed to Andy, remove `next: developer` from its linked issue if present. Andy alone moves the PR to `next: marge` after a passing review.
 3. Verify the PR routing and the `Tests` workflow result for the current head. Fix failures on the PR branch as appropriate. Report the PR URL, validation results, and any unresolved blocker or pending check, then stop before merge. Do not claim the handoff succeeded if a required GitHub update failed.
 
-Only the owner applies `next: del`. Del's process review, when requested, happens after merge and does not replace Andy's or Marge's review.
+Only the owner applies `next: del`. After a qualifying merge with pending release or live checks, Marge records the merged PR and pending checks on the linked issue and applies `next: pilot`; Pat acts only when invoked. Documentation-only verification follow-ups are not routed back through release or live verification. Del's process review, when requested, happens after merge and does not replace Andy's or Marge's review.

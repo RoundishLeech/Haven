@@ -1,6 +1,6 @@
 ---
 name: haven-feature
-description: End-to-end process for any Haven change, from GitHub issue through design decisions, worktree, implementation, tests, docs and pull request, then (after Marge - Merge Gatekeeper merges) release and live verification. Use when starting, continuing or finishing a feature, fix or hardening change in the Haven repository.
+description: End-to-end process for any Haven change, from GitHub issue through design decisions, worktree, implementation, tests, docs and pull request, then (after Marge - Merge Gatekeeper merges) release and live verification by Pat - Pilot Verifier. Use when starting, continuing or finishing a feature, fix or hardening change in the Haven repository.
 ---
 
 # Haven feature process
@@ -54,16 +54,18 @@ Follow these steps in order. Do not skip a step; if one cannot be completed, sto
 - If either agent moves the PR to `next: developer`, push fixes to the same branch, then replace `next: developer` with `next: andy`. A new commit needs a new review from Andy.
 - **Del - Delivery Manager** may review the process on owner-selected merged PRs and groom issues for process readiness. This is post-merge and does not replace Andy's or Marge's review. Only the owner applies `next: del`; do not use it to hand off work to Del.
 
-## 8. After merge: clean up and release
+## 8. After merge: clean up and hand off
 
 Continue only after Marge has merged the PR.
 
 - Remove the worktree: `git worktree remove ../Haven.worktrees/<topic>`.
 - Update the primary checkout: `git switch main && git pull --ff-only`.
-- If `guest/` or `tools/` changed, publish a guest release with the `haven-release` skill.
+- Do not publish releases or perform live verification as the developer. For a qualifying merge with an outstanding release or live check, Marge records the merged PR and pending checks on the linked issue and applies `next: pilot`; Pat acts only when invoked.
+- Do not route a documentation-only verification follow-up back through release or live verification.
 
-## 9. Live verification and close
+## 9. Release, live verification and close
 
-- Verify on a live pilot Haven as described in the `haven-release` skill, and record the results in the issue.
-- Update documentation to remove the "not yet verified" wording for what was verified, through another pull request.
-- Close the issue only when verification is complete. Create sub-issues for anything left over.
+- Pat - Pilot Verifier handles this step when invoked for an issue with pending release or live checks. Pat follows the `haven-release` skill, publishes qualifying guest releases, verifies the listed checks on a live pilot Haven and records the release tag, provider, date and result for each check on the issue.
+- Pat removes `next: pilot` while blocked waiting for an owner-provided prerequisite or approval, records what is pending, and waits for the owner to reapply the label and invoke Pat.
+- On failure, Pat leaves the original issue open and opens or links a fix issue through this skill, routing technical review to Andy. Do not edit a published release or claim a pass.
+- Update documentation to describe only the verified behavior through a pull request. Pat may close the issue only after all required live checks pass, evidence is recorded, and any required verification documentation PR has landed. Create sub-issues for remaining work.
