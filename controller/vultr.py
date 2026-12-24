@@ -311,13 +311,16 @@ def attach_and_confirm(client, block_id, instance_id):
         poll(ready, 60, timeout)
 
 
-def check_user_data(request):
+def check_user_data(request, controller_egress_ipv4=None, controller_client_certificate=None):
     """Check the user data fits using the longest supported mount IDs, before any API access."""
-    return first_boot_user_data(request, guest_disks(request, {role: "x" * 20 for role in ROLES}))
+    return first_boot_user_data(request, guest_disks(request, {role: "x" * 20 for role in ROLES}),
+                                controller_egress_ipv4, controller_client_certificate)
 
 
-def create(request, client):
-    check_user_data(request)
+def create(request, client, controller_egress_ipv4=None, controller_client_certificate=None):
+    if controller_egress_ipv4 is not None and controller_client_certificate is None:
+        raise ControllerError("pilot client certificate is required for configured claim-code retrieval")
+    check_user_data(request, controller_egress_ipv4, controller_client_certificate)
     preflight(request, client)
     instances, blocks = inventory(request, client)
     if instances or blocks:
@@ -335,7 +338,8 @@ def create(request, client):
                           "message": "Vultr volume create accepted."}), flush=True)
     try:
         mount_ids = wait_for_mount_ids(client, block_ids)
-        user_data = first_boot_user_data(request, guest_disks(request, mount_ids))
+        user_data = first_boot_user_data(request, guest_disks(request, mount_ids),
+                                         controller_egress_ipv4, controller_client_certificate)
     except (ControllerError, KeyboardInterrupt) as error:
         raise ControllerError(
             f"Volumes {block_ids} were created, but no instance was requested: {error or 'interrupted'}. "
@@ -353,13 +357,14 @@ def create(request, client):
     return instance_id, block_ids
 
 
-def deploy(request, client, azure):
+def deploy(request, client, azure, controller_egress_ipv4=None, controller_client_certificate=None):
     label = dns_label(request["hostname"])
     if len(label) > 60:
         raise ControllerError("pilot hostname label must be at most 60 characters for its nameserver name")
     azure.authenticate()
     azure.check_available(label)
-    instance_id, block_ids = create(request, client)
+    instance_id, block_ids = create(
+        request, client, controller_egress_ipv4, controller_client_certificate)
     try:
         for role in ROLES:
             address = wait_for_instance(request, client, instance_id)

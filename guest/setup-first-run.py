@@ -45,6 +45,11 @@ PILOT_APPS = ("filestash", "immich", "openwebui", "hermes")
 # Inbound IPv4 the guest serves: SSH, authoritative DNS, HTTP redirect and HTTPS. IPv6 is not published.
 FIREWALL_ALLOW = (("tcp", "22"), ("udp", "53"), ("tcp", "53"), ("tcp", "80"), ("tcp", "443"))
 CONSOLE = Path("/dev/console")
+SSH_HOST_KEY = Path("/etc/ssh/ssh_host_ed25519_key.pub")
+CONTROLLER_MILESTONES = {
+    "starting", "storage_verified", "network_ready", "certificate_ready",
+    "services_ready", "https_ready", "failed",
+}
 FALCO_VERSION = "0.45.2"
 # Fingerprint 478B2FBBC75F4237B731DA4365106822B35B1B1F, published in Falco's 2026 key rotation.
 FALCO_KEY = "falcosecurity-B35B1B1F.asc"
@@ -59,6 +64,20 @@ def progress(message):
     print(line, flush=True)
     with CONSOLE.open("a", encoding="ascii") as console:
         console.write(line + "\n")
+
+
+def report_controller_progress(milestone):
+    if milestone not in CONTROLLER_MILESTONES:
+        raise RuntimeError("invalid controller progress milestone")
+    path = BASE / "state/claim/controller-progress"
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    fd = os.open(temporary, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="ascii") as output:
+        output.write(milestone + "\n")
+        output.flush()
+        os.fsync(output.fileno())
+    os.replace(temporary, path)
 
 
 @contextmanager
@@ -107,7 +126,26 @@ def instance():
     email = config["acme_email"]
     if not isinstance(email, str) or len(email) > 254 or not re.fullmatch(r"[^\s@]+@[^\s@]+", email):
         raise RuntimeError("invalid ACME email")
-    return hostname, email
+    egress = config.get("controller_egress_ipv4")
+    if egress is not None:
+        try:
+            address = ipaddress.IPv4Address(egress)
+        except (ipaddress.AddressValueError, TypeError):
+            raise RuntimeError("invalid controller egress IPv4 address") from None
+        if not address.is_global or str(address) != egress:
+            raise RuntimeError("invalid controller egress IPv4 address")
+        egress = str(address)
+    client_certificate = config.get("controller_client_certificate")
+    if client_certificate is None and egress is not None:
+        raise RuntimeError("controller egress allowlist requires a client certificate")
+    if (client_certificate is not None
+            and (not isinstance(client_certificate, str) or len(client_certificate) > 8192
+                 or not re.fullmatch(
+                     r"-----BEGIN CERTIFICATE-----\n(?:[A-Za-z0-9+/]{1,64}={0,2}\n)+"
+                     r"-----END CERTIFICATE-----\n?",
+                     client_certificate))):
+        raise RuntimeError("invalid controller client certificate")
+    return hostname, email, egress, client_certificate
 
 
 def public_ipv4():
@@ -254,17 +292,55 @@ def write(path, content, mode=0o600):
         file.write(content)
 
 
-def nginx_config(hostname):
+def nginx_config(hostname, controller_egress_ipv4=None, client_certificate_configured=False):
+    if controller_egress_ipv4 is not None:
+        try:
+            address = ipaddress.IPv4Address(controller_egress_ipv4)
+        except (ipaddress.AddressValueError, TypeError):
+            raise RuntimeError("invalid controller egress IPv4 address") from None
+        if not address.is_global or str(address) != controller_egress_ipv4:
+            raise RuntimeError("invalid controller egress IPv4 address")
+        if not client_certificate_configured:
+            raise RuntimeError("controller egress allowlist requires a client certificate")
+        controller_egress_ipv4 = str(address)
+    claim_code_access = (f"        allow {controller_egress_ipv4};\n"
+                         if controller_egress_ipv4 is not None else "")
+    client_certificate = ("""
+        ssl_client_certificate /etc/nginx/pilot-controller-client.crt;
+        ssl_verify_client optional;""" if client_certificate_configured else "")
+    claim_code_authentication = ("            if ($ssl_client_verify != SUCCESS) { return 403; }\n"
+                                 if client_certificate_configured else "")
     https = f"""
     server {{
         listen 443;
         server_name {hostname};
         ssl_certificate /etc/letsencrypt/live/{hostname}/fullchain.pem;
         ssl_certificate_key /etc/letsencrypt/live/{hostname}/privkey.pem;
+{client_certificate}
         ssl_protocols TLSv1.2 TLSv1.3;
         recursive_error_pages on;
         proxy_buffers 8 16k;
         proxy_buffer_size 32k;
+        location = /_haven/pilot/status {{
+            access_log off;
+            limit_except GET {{ deny all; }}
+            set $first_run http://haven-first-run:8080;
+            proxy_pass $first_run;
+            proxy_set_header Host $host;
+            proxy_set_header X-Forwarded-Proto https;
+        }}
+        location = /_haven/pilot/claim-code {{
+            access_log off;
+{claim_code_authentication.rstrip()}
+{claim_code_access}            deny all;
+            limit_except GET {{ deny all; }}
+            proxy_buffering off;
+            set $first_run http://haven-first-run:8080;
+            proxy_pass $first_run;
+            proxy_set_header Host $host;
+            proxy_set_header X-Forwarded-Proto https;
+            proxy_set_header X-Real-IP $remote_addr;
+        }}
         location / {{
             root /var/www/claim;
             error_page 418 = @homepage;
@@ -507,7 +583,9 @@ def bootstrap_password_hash():
     return password_hash
 
 
-def create_containers(hostname):
+def create_containers(hostname, controller_egress_ipv4, client_certificate_configured=False):
+    if not SSH_HOST_KEY.is_file():
+        raise RuntimeError("SSH host public key is missing")
     envfile = BASE / "secrets/authentik.env"
     password, secret, token = secrets.token_urlsafe(36), secrets.token_urlsafe(64), secrets.token_urlsafe(48)
     password_hash = bootstrap_password_hash()
@@ -530,23 +608,43 @@ def create_containers(hostname):
                       "--mount", mount(BASE / "state/authentik-templates", "/templates"),
                       AUTHENTIK, role)
     worker_env.unlink()
-    docker_create("haven-first-run", "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=32m",
-                  "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-                  "--env", f"HAVEN_HOSTNAME={hostname}",
-                  "--mount", mount(BASE / "state/claim", "/state"),
-                  "--mount", mount(bootstrap_dir, "/run/haven-bootstrap"),
-                  "--mount", mount(SACRED, "/sacred"), "haven-first-run:pilot")
     docker_create("haven-homepage", "--user", "1000:1000", "--cap-drop", "ALL",
                   "--security-opt", "no-new-privileges",
                   "--env", f"HOMEPAGE_ALLOWED_HOSTS={hostname}",
                   "--mount", mount(BASE / "config/homepage", "/app/config"), HOMEPAGE)
+    client_certificate_mount = (("--mount", mount(BASE / "config/pilot-controller-client.crt",
+                                                  "/etc/nginx/pilot-controller-client.crt", True))
+                                if client_certificate_configured else ())
     docker_create("haven-nginx", "-p", "0.0.0.0:80:80", "-p", "0.0.0.0:443:443",
                   "--mount", mount("/run/haven-install/http.sock", "/run/haven-install.sock", True),
                   "--mount", mount(BASE / "config/nginx.conf", "/etc/nginx/nginx.conf", True),
+                  *client_certificate_mount,
                   "--mount", mount(BASE / "config/apps", "/etc/nginx/apps", True),
                   "--mount", mount(BASE / "state/claim", "/var/www/claim", True),
                   "--mount", mount(BASE / "secrets/letsencrypt", "/etc/letsencrypt", True),
                   NGINX)
+    nginx_ip = run("docker", "inspect", "-f",
+                   "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
+                   "haven-nginx", capture=True).stdout.strip()
+    try:
+        nginx_ip = str(ipaddress.IPv4Address(nginx_ip))
+    except ipaddress.AddressValueError:
+        raise RuntimeError("NGINX has no valid IPv4 address on the pilot network") from None
+    if not ipaddress.IPv4Address(nginx_ip).is_private:
+        raise RuntimeError("NGINX must have a private IPv4 address on the pilot network")
+    first_run_args = [
+        "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=32m",
+        "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+        "--env", f"HAVEN_HOSTNAME={hostname}",
+        "--env", f"HAVEN_NGINX_IP={nginx_ip}",
+        "--mount", mount(BASE / "state/claim", "/state"),
+        "--mount", mount(bootstrap_dir, "/run/haven-bootstrap"),
+        "--mount", mount(SSH_HOST_KEY, "/app/ssh_host_ed25519_key.pub", True),
+        "--mount", mount(SACRED, "/sacred"),
+    ]
+    if controller_egress_ipv4 is not None:
+        first_run_args.extend(("--env", f"HAVEN_CONTROLLER_EGRESS_IPV4={controller_egress_ipv4}"))
+    docker_create("haven-first-run", *first_run_args, "haven-first-run:pilot")
 
 
 def unit_files():
@@ -684,7 +782,7 @@ def setup():
     progress("Provisioning started. Progress updates repeat every 30s during long stages; "
              "do not enter owner details until HTTPS is ready.")
     provision("Verifying storage", verify_disks)
-    hostname, email = instance()
+    hostname, email, controller_egress_ipv4, controller_client_certificate = instance()
     marker = STATE / "first-run-setup-started"
     write(marker, "First Run Process attempted; do not rerun on this VM.\n")
     if BASE.exists() or BASE.is_symlink():
@@ -694,6 +792,8 @@ def setup():
                  "state/postgres", "state/authentik-media", "state/authentik-templates"):
         (BASE / name).mkdir(mode=0o700, parents=True, exist_ok=True)
     (BASE / "state/claim").chmod(0o755)
+    report_controller_progress("starting")
+    report_controller_progress("storage_verified")
     for name in ("state/authentik-media", "state/authentik-templates", "config/homepage"):
         os.chown(BASE / name, 1000, 1000)
     spec = importlib.util.spec_from_file_location("haven_app", Path(__file__).with_name("haven-app.py"))
@@ -716,13 +816,18 @@ def setup():
     address = public_ipv4()
     provision("Configuring authoritative DNS", configure_dns, hostname, address)
     provision("Waiting for public DNS delegation (up to 30 minutes)", wait_for_dns, hostname, address)
+    report_controller_progress("network_ready")
     provision("Requesting base and wildcard HTTPS certificate", certbot,
               "certonly", "--authenticator", "dns-rfc2136",
               "--dns-rfc2136-credentials", str(BASE / "secrets/rfc2136.ini"),
               "--dns-rfc2136-propagation-seconds", "10", "--agree-tos",
               "--email", email, "-d", hostname, "-d", "*." + hostname)
+    report_controller_progress("certificate_ready")
     verify_disks()
-    write(BASE / "config/nginx.conf", nginx_config(hostname))
+    write(BASE / "config/nginx.conf", nginx_config(
+        hostname, controller_egress_ipv4, controller_client_certificate is not None))
+    if controller_client_certificate is not None:
+        write(BASE / "config/pilot-controller-client.crt", controller_client_certificate, 0o644)
     write(BASE / "config/Dockerfile", f"""FROM {PYTHON}
 RUN apt-get update && apt-get install -y --no-install-recommends openssh-client openssl && rm -rf /var/lib/apt/lists/*
 COPY first-run.py /app/first-run.py
@@ -737,11 +842,12 @@ CMD ["python", "/app/first-run.py"]
     unit_files()
     run("systemctl", "daemon-reload")
     run("systemctl", "enable", "--now", "haven-install.socket")
-    create_containers(hostname)
+    create_containers(hostname, controller_egress_ipv4, controller_client_certificate is not None)
     run("docker", "network", "connect", "--ip", APPS_NGINX_IP, APPS_NETWORK, "haven-nginx")
     HAVEN_APP_LINK.unlink(missing_ok=True)
     HAVEN_APP_LINK.symlink_to(SCRIPTS / "haven-app.py")
     write(STATE / "first-run-configured", "Haven pilot containers configured.\n")
+    report_controller_progress("services_ready")
     progress("Starting guest services; database and identity initialization may take several minutes.")
     run("systemctl", "start", "haven-pilot.service")
     run("systemctl", "enable", "haven-pilot.service")
@@ -809,14 +915,17 @@ def start():
     provision("Waiting for clock synchronization (up to 2 minutes)", wait_for_clock)
     if not (STATE / "first-run-configured").is_file():
         raise RuntimeError("First Run Process was not fully configured; rebuild the VM")
-    hostname, _ = instance()
+    hostname, _, _, _ = instance()
     claim = BASE / "state/claim/claim.sqlite3"
     module = claim_module()
+    module.remove_claim_code(claim)
     claim_state = module.state(claim) if claim.exists() else None
     if claim_state == "completed":
         module.write_completed(claim.parent)
     elif claim_state not in (None, "open"):
         print(f"FirstRun claim is {claim_state}; rebuild the disposable VM.", file=sys.stderr, flush=True)
+    else:
+        report_controller_progress("services_ready")
     with stage("Starting database (readiness wait up to 2 minutes)"):
         run("docker", "start", "haven-postgresql")
         for _ in range(60):
@@ -853,6 +962,7 @@ def start():
             else:
                 raise RuntimeError("trusted HTTPS FirstRun endpoint did not become ready")
         progress(f"HTTPS is ready at https://{hostname}/.")
+        report_controller_progress("https_ready")
         if claim_state is None:
             module.initialize(claim, Path("/dev/console"))
 
@@ -885,6 +995,8 @@ if __name__ == "__main__":
         else:
             raise RuntimeError("invalid arguments")
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.CalledProcessError) as error:
+        if (BASE / "state/claim").is_dir():
+            report_controller_progress("failed")
         progress("Guest operation FAILED. Inspect journalctl -u haven-first-boot.service "
                  "-u haven-pilot.service for details; do not rerun provisioning on this VM.")
         print(f"Haven First Run Process failed: {error}", file=sys.stderr, flush=True)

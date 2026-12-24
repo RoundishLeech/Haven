@@ -1,12 +1,16 @@
 import copy
+import base64
 import hashlib
 import http.client
+import hmac
 import io
 import json
+import os
 import subprocess
 import tempfile
 import unittest
 import urllib.error
+from types import SimpleNamespace
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
@@ -16,6 +20,9 @@ import haven
 
 
 REQUEST = json.loads((Path(__file__).parent / "example-request.json").read_text())
+CLIENT_CERT = ("-----BEGIN CERTIFICATE-----\n"
+               "QUJDRA==\n"
+               "-----END CERTIFICATE-----\n")
 
 
 def catalog():
@@ -204,6 +211,159 @@ class TokenTests(unittest.TestCase):
             self.assertEqual(haven.main(["preflight", path, "--env-file", "local.env"]), 0)
             read_token.assert_called_once_with(Path("local.env"))
             self.assertEqual(preflight.call_args.args[1].token, "token")
+
+
+class PilotEnrollmentTests(unittest.TestCase):
+    KEY = base64.b64encode(bytes(range(32))).decode("ascii")
+    STATUS = {
+        "version": 1, "hostname": "haven1.hvn.nz",
+        "host_keys": [{"type": "ssh-ed25519", "key": KEY}],
+        "bootstrap_milestone": "https_ready", "first_run_state": "open",
+    }
+
+    def test_optional_egress_is_public_ipv4_and_non_secret_user_data(self):
+        user_data = common.first_boot_user_data(
+            REQUEST, controller_egress_ipv4="8.8.8.8",
+            controller_client_certificate=CLIENT_CERT)
+        config = json.loads(user_data.removeprefix("#cloud-config\n"))
+        instance = json.loads(config["write_files"][-1]["content"])
+        self.assertEqual(instance["controller_egress_ipv4"], "8.8.8.8")
+        self.assertEqual(instance["controller_client_certificate"], CLIENT_CERT)
+        self.assertNotIn("callback_token", user_data)
+        self.assertNotIn("ssh_host_ed25519_key", user_data)
+        for invalid in ("127.0.0.1", "2001:4860:4860::8888", "not-an-ip"):
+            with self.subTest(invalid=invalid), self.assertRaises(common.ControllerError):
+                common.first_boot_user_data(
+                    REQUEST, controller_egress_ipv4=invalid,
+                    controller_client_certificate=CLIENT_CERT)
+        with self.assertRaisesRegex(common.ControllerError, "requires a client certificate"):
+            common.first_boot_user_data(REQUEST, controller_egress_ipv4="8.8.8.8")
+
+    def test_status_schema_rejects_wrong_host_unknown_values_and_invalid_keys(self):
+        common.validate_pilot_status(self.STATUS, "haven1.hvn.nz")
+        for changes in (
+                {"hostname": "other.hvn.nz"},
+                {"bootstrap_milestone": "failed: command output"},
+                {"first_run_state": "open; secret"},
+                {"host_keys": [{"type": "ssh-rsa", "key": self.KEY}]},
+                {"extra": "unexpected"},
+        ):
+            payload = dict(self.STATUS)
+            payload.update(changes)
+            with self.subTest(changes=changes), self.assertRaises(common.ControllerError):
+                common.validate_pilot_status(payload, "haven1.hvn.nz")
+
+    def test_pilot_https_response_requires_verified_non_cacheable_json(self):
+        response = io.BytesIO(json.dumps(self.STATUS).encode())
+        response.status = 200
+        response.headers = {"Content-Type": "application/json; charset=utf-8",
+                            "Cache-Control": "no-store"}
+        response.geturl = lambda: "https://haven1.hvn.nz/_haven/pilot/status"
+        opener = SimpleNamespace(open=unittest.mock.Mock(return_value=response))
+        with patch.object(common.urllib.request, "build_opener", return_value=opener):
+            payload = common.pilot_https_json(
+                "haven1.hvn.nz", "/_haven/pilot/status", 4096)
+        self.assertEqual(payload, self.STATUS)
+        request = opener.open.call_args.args[0]
+        self.assertEqual(request.full_url, response.geturl())
+        self.assertEqual(opener.open.call_args.kwargs["timeout"], 10)
+
+        response = io.BytesIO(json.dumps(self.STATUS).encode())
+        response.status = 200
+        response.headers = {"Content-Type": "application/json", "Cache-Control": "public"}
+        response.geturl = lambda: "https://haven1.hvn.nz/_haven/pilot/status"
+        opener.open.return_value = response
+        with patch.object(common.urllib.request, "build_opener", return_value=opener):
+            with self.assertRaisesRegex(common.ControllerError, "cacheable"):
+                common.pilot_https_json("haven1.hvn.nz", "/_haven/pilot/status", 4096)
+
+    def test_pilot_https_json_loads_client_identity_when_supplied(self):
+        response = io.BytesIO(json.dumps(self.STATUS).encode())
+        response.status = 200
+        response.headers = {"Content-Type": "application/json", "Cache-Control": "no-store"}
+        response.geturl = lambda: "https://haven1.hvn.nz/_haven/pilot/claim-code"
+        context = unittest.mock.Mock()
+        opener = SimpleNamespace(open=unittest.mock.Mock(return_value=response))
+        with patch.object(common.ssl, "create_default_context", return_value=context), \
+                patch.object(common.urllib.request, "build_opener", return_value=opener):
+            common.pilot_https_json("haven1.hvn.nz", "/_haven/pilot/claim-code", 1024,
+                                    Path("client.crt"), Path("client.key"))
+        context.load_cert_chain.assert_called_once_with("client.crt", "client.key")
+
+    def test_controller_replaces_only_exact_hostname_entries(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "known_hosts"
+            salt = b"0123456789abcdef"
+            hashed = base64.b64encode(hmac.new(salt, b"haven1.hvn.nz", hashlib.sha1).digest()).decode()
+            path.write_text(
+                f"haven1.hvn.nz ssh-ed25519 {base64.b64encode(b'o' * 32).decode()}\n"
+                f"haven1.hvn.nz,peer.hvn.nz ssh-rsa {base64.b64encode(b'p' * 32).decode()}\n"
+                f"|1|{base64.b64encode(salt).decode()}|{hashed} ssh-ed25519 "
+                f"{base64.b64encode(b'h' * 32).decode()}\n"
+                "unrelated.hvn.nz ssh-ed25519 " + base64.b64encode(b'u' * 32).decode() + "\n",
+                encoding="ascii")
+            self.assertTrue(haven.record_host_key(
+                "haven1.hvn.nz", self.STATUS["host_keys"][0], path))
+            text = path.read_text(encoding="ascii")
+            self.assertIn(f"haven1.hvn.nz ssh-ed25519 {self.KEY}", text)
+            self.assertIn(f"peer.hvn.nz ssh-rsa {base64.b64encode(b'p' * 32).decode()}", text)
+            self.assertIn(f"unrelated.hvn.nz ssh-ed25519 {base64.b64encode(b'u' * 32).decode()}", text)
+            self.assertNotIn(hashed, text)
+            self.assertFalse(haven.record_host_key(
+                "haven1.hvn.nz", self.STATUS["host_keys"][0], path))
+
+    def test_controller_generates_and_cleans_per_host_client_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cert = haven.generate_pilot_client_identity("haven1", directory)
+            certificate, private_key = haven.pilot_client_paths("haven1", directory)
+            self.assertIn("BEGIN CERTIFICATE", cert)
+            self.assertEqual(certificate.stat().st_mode & 0o777, 0o644)
+            self.assertEqual(private_key.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(haven.generate_pilot_client_identity("haven1", directory), cert)
+            user_data = common.first_boot_user_data(
+                REQUEST, controller_egress_ipv4="8.8.8.8",
+                controller_client_certificate=cert)
+            self.assertNotIn(private_key.read_text(), user_data)
+            haven.remove_pilot_client_identity("haven1", directory)
+            self.assertFalse(certificate.exists())
+            self.assertFalse(private_key.exists())
+
+    def test_poll_enrolls_after_schema_validation_and_claim_code_requires_allowlist(self):
+        with tempfile.TemporaryDirectory() as directory:
+            known_hosts = Path(directory) / "known_hosts"
+            with patch.object(haven, "pilot_https_json", return_value=self.STATUS) as fetch:
+                status = haven.poll_pilot_status("haven1", known_hosts)
+            self.assertEqual(status, {
+                "hostname": "haven1.hvn.nz", "bootstrap_milestone": "https_ready",
+                "first_run_state": "open", "host_key_recorded": True,
+            })
+            self.assertEqual(fetch.call_args.args[:2], (
+                "haven1.hvn.nz", "/_haven/pilot/status"))
+            self.assertIn(self.KEY, known_hosts.read_text())
+
+        with tempfile.TemporaryDirectory() as directory:
+            certificate, private_key = haven.pilot_client_paths("haven1", directory)
+            haven.generate_pilot_client_identity("haven1", directory)
+            with patch.object(haven, "pilot_https_json", return_value={
+                    "version": 1, "hostname": "haven1.hvn.nz", "code": "00123"}) as fetch:
+                self.assertEqual(haven.retrieve_claim_code("haven1", "8.8.8.8", directory), "00123")
+                self.assertEqual(fetch.call_args.args[:2], (
+                    "haven1.hvn.nz", "/_haven/pilot/claim-code"))
+                self.assertEqual(fetch.call_args.args[3:], (certificate, private_key))
+                with self.assertRaisesRegex(haven.ControllerError, "requires a verified"):
+                    haven.retrieve_claim_code("haven1", None, directory)
+                self.assertEqual(fetch.call_count, 1)
+
+    def test_terminal_pilot_status_cleans_client_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            certificate, private_key = haven.pilot_client_paths("haven1", directory)
+            certificate.write_text(CLIENT_CERT)
+            private_key.write_text("local-only")
+            payload = dict(self.STATUS, first_run_state="completed")
+            with patch.object(haven, "pilot_https_json", return_value=payload):
+                haven.poll_pilot_status("haven1", Path(directory) / "known_hosts", directory)
+            self.assertFalse(certificate.exists())
+            self.assertFalse(private_key.exists())
 
 
 class PreflightTests(unittest.TestCase):
@@ -524,6 +684,28 @@ class LifecycleTests(unittest.TestCase):
                 patch.object(haven, "VoyagerClient"), patch.object(haven, "deploy") as deploy:
             self.assertEqual(haven.main(["create", path, "--env-file", ".env", "--authorize-create"]), 0)
         self.assertEqual(deploy.call_args.args[0]["hostname"], REQUEST["hostname"])
+
+    def test_blank_egress_disables_client_identity_generation(self):
+        path = str(Path(__file__).parent / "example-request.json")
+        with patch.object(haven, "read_env", return_value={"HAVEN_CONTROLLER_EGRESS_IPV4": ""}), \
+                patch.object(haven, "read_token", return_value="token"), patch.object(haven, "AzureDNS"), \
+                patch.object(haven, "VoyagerClient"), patch.object(haven, "generate_pilot_client_identity") as generate, \
+                patch.object(haven, "deploy") as deploy:
+            self.assertEqual(haven.main(["create", path, "--env-file", ".env", "--hostname", "haven1",
+                                         "--authorize-create"]), 0)
+        generate.assert_not_called()
+        self.assertIsNone(deploy.call_args.kwargs["controller_egress_ipv4"])
+        self.assertIsNone(deploy.call_args.kwargs["controller_client_certificate"])
+
+    def test_invalid_egress_fails_before_client_identity_generation(self):
+        path = str(Path(__file__).parent / "example-request.json")
+        with patch.object(haven, "read_env", return_value={"HAVEN_CONTROLLER_EGRESS_IPV4": "192.0.2.1"}), \
+                patch.object(haven, "generate_pilot_client_identity") as generate, \
+                patch.object(haven, "deploy") as deploy, redirect_stderr(io.StringIO()):
+            self.assertEqual(haven.main(["create", path, "--env-file", ".env", "--hostname", "haven1",
+                                         "--authorize-create"]), 1)
+        generate.assert_not_called()
+        deploy.assert_not_called()
 
     def test_create_invalid_or_cancelled_hostname_never_accesses_credentials(self):
         path = str(Path(__file__).parent / "example-request.json")
