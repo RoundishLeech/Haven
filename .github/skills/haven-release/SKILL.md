@@ -28,10 +28,36 @@ Check the result:
 - Download the published `haven-guest.tar.gz`, compare its SHA-256 with the script's output, and list the archive to confirm the changed files are present.
 - Comment on the issue with the pull request, release tag and the live checks still to do.
 
+## Readiness before creating a pilot VM
+
+Before asking the owner to approve a billable VM create, check every item below without connecting to any Haven. If any check fails, do not ask for create approval. Record what is missing on the issue and follow the blocked handoff under "Pilot Verifier boundaries and evidence".
+
+- `gh auth status` succeeds.
+- The owner-named request file passes `python3 controller/haven.py validate <request>`. The `--env-file` file exists and contains the credential names that `controller/README.md` lists for the provider and Azure DNS. Check names only (for example `grep -o '^[A-Z_]*=' .env`); never print values.
+- `ssh-add -l` reaches an agent and lists the `haven-pilot` key `SHA256:mhyoU5c1iJdDU2vNw0mV8d7P016HLOPqf+rJfPfa0CY` (ED25519). This fingerprint is not secret. If no agent is reachable, ask the owner for the agent socket path. Do not search for agent sockets, or create, load or unlock keys.
+- The host-key trust step for the new VM can be completed. Under "SSH to Havens" in `AGENTS.md`, this means the owner confirms they are available to verify the new VM's host key through the provider console once it is running. Skip this item only if the issue's checks need no SSH.
+
+## Pilot deploy flow
+
+Use the existing controller commands from the primary checkout. The owner names the request file and the hostname label. `<id>` is the Vultr instance ID or the Voyager server ID.
+
+1. `python3 controller/haven.py validate <request>`
+2. `python3 controller/haven.py preflight <request> --env-file .env`
+3. `python3 controller/haven.py status <request> --env-file .env --hostname <label>`. Confirm that no instance or volume exists for the hostname.
+4. Complete the readiness checks above, then ask the owner to approve the create. State the provider, hostname, plan and release.
+5. `python3 controller/haven.py create <request> --env-file .env --hostname <label> --guest-release <tag> --authorize-create`. Record the hostname, instance or server ID, and IPv4 from the output.
+6. Wait until `https://<hostname>/` responds with a publicly trusted certificate. Create does not confirm DNS propagation or guest readiness.
+7. Complete the host-key trust step, then run the SSH or browser checks.
+8. Record the evidence on the issue.
+9. Ask the owner to approve the delete, then run `python3 controller/haven.py delete <request> --env-file .env --hostname <label> --server-id <id> --authorize-delete` and confirm the `DELETE <id>` prompt. Delete waits for the DNS TTL to expire before deleting the VM.
+10. `python3 controller/haven.py status <request> --env-file .env --hostname <label>` shows no instance or volume. The controller does not verify that billing stopped; say so in the evidence.
+
+After a timeout, interruption, error or unclear result from `create` or `delete`, do not retry. Record the output on the issue and ask the owner to resolve the outcome, as `controller/README.md` describes.
+
 ## Verify on a live pilot
 
 - Changes limited to `haven-app.py` and `guest/apps/`: run `sudo haven-app dev-reset` (or **Development reset** on `/install/`) on a disposable pilot; it installs the newest `guest-v*` release.
-- Changes to foundation scripts need a fresh pilot VM created with the new bundle.
+- Changes to foundation scripts need a fresh pilot VM created with the new bundle, following "Readiness before creating a pilot VM" and "Pilot deploy flow".
 - Before connecting to a pilot over SSH, the owner must verify its host key and load the SSH key, as described under "SSH to Havens" in `AGENTS.md`. If SSH reports an unknown or changed host key, or no key is loaded, stop and ask the owner.
 - Run the live checks listed in the issue, recording the release tag, provider and date with each result.
 - If a check fails, open a fix through the `haven-feature` process; do not edit the release.
