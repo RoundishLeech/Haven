@@ -2,15 +2,18 @@
 """Disposable pilot owner claim. Run behind the Haven HTTPS proxy only."""
 
 import hashlib
+import ipaddress
 import json
 import os
 import re
 import secrets
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 import urllib.parse
 import urllib.error
 import urllib.request
@@ -18,6 +21,9 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 DB = Path("/state/claim.sqlite3")
+CLAIM_CODE = Path("/state/claim-code")
+CONTROLLER_PROGRESS = Path("/state/controller-progress")
+SSH_HOST_KEY = Path("/app/ssh_host_ed25519_key.pub")
 DATA = Path("/sacred")
 FIELDS = ("first_name", "surname", "preferred_first_name", "external_email", "external_mobile")
 LIFETIME = 15 * 60
@@ -42,24 +48,47 @@ def connect(path=DB):
     return db
 
 
+@contextmanager
+def database(path):
+    db = connect(path)
+    try:
+        with db:
+            yield db
+    finally:
+        db.close()
+
+
 def initialize(path, console):
-    """Create the claim once, then disclose its code only to the VM console."""
+    """Create the claim once, retain its code root-only, and disclose it to the VM console."""
     os.umask(0o077)
     fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     os.close(fd)
     code = f"{secrets.randbelow(100000):05d}"
     salt = secrets.token_bytes(32)
     boot_id = BOOT_ID.read_text(encoding="ascii").strip()
-    with connect(path) as db:
+    with database(path) as db:
         db.execute("CREATE TABLE claim (status TEXT NOT NULL, salt BLOB NOT NULL, "
                    "digest BLOB NOT NULL, expires REAL NOT NULL, attempts INTEGER NOT NULL, "
                    "boot_id TEXT NOT NULL, monotonic_expires REAL NOT NULL)")
         db.execute("INSERT INTO claim VALUES (?, ?, ?, ?, ?, ?, ?)",
                    ("open", salt, digest(salt, code), time.time() + LIFETIME, 0,
                     boot_id, time.monotonic() + LIFETIME))
+    fd = os.open(path.parent / "claim-code", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "w", encoding="ascii") as output:
+        output.write(code + "\n")
+        output.flush()
+        os.fsync(output.fileno())
     with open(console, "w", encoding="ascii") as output:
         output.write(f"Haven FirstRun claim code: {code}\n")
         output.flush()
+
+
+def remove_claim_code(path=DB):
+    (path.parent / "claim-code").unlink(missing_ok=True)
+
+
+def remove_controller_progress():
+    CONTROLLER_PROGRESS.unlink(missing_ok=True)
 
 
 def expired(expires, boot_id, monotonic_expires):
@@ -69,20 +98,83 @@ def expired(expires, boot_id, monotonic_expires):
 
 
 def state(path=DB):
-    with connect(path) as db:
+    with database(path) as db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT status, expires, boot_id, monotonic_expires FROM claim").fetchone()
         if row is None:
             raise RuntimeError("claim state is missing")
         if row[0] == "open" and expired(*row[1:]):
             db.execute("UPDATE claim SET status = 'expired'")
+            remove_claim_code(path)
+            remove_controller_progress()
             return "expired"
         if row[0] == "open":
             boot_id = BOOT_ID.read_text(encoding="ascii").strip()
             if boot_id != row[2]:
                 db.execute("UPDATE claim SET boot_id = ?, monotonic_expires = ?",
                            (boot_id, time.monotonic() + max(0, row[1] - time.time())))
+        else:
+            remove_claim_code(path)
+            remove_controller_progress()
         return row[0]
+
+
+def read_host_key():
+    fields = SSH_HOST_KEY.read_text(encoding="ascii").split()
+    if len(fields) < 2 or fields[0] != "ssh-ed25519":
+        raise RuntimeError("SSH host public key is unavailable")
+    try:
+        key = base64.b64decode(fields[1], validate=True)
+    except (ValueError, base64.binascii.Error):
+        raise RuntimeError("SSH host public key is invalid") from None
+    if len(key) != 32:
+        raise RuntimeError("SSH host public key is invalid")
+    return {"type": "ssh-ed25519", "key": fields[1]}
+
+
+def controller_progress():
+    try:
+        milestone = CONTROLLER_PROGRESS.read_text(encoding="ascii").strip()
+    except FileNotFoundError:
+        milestone = "https_ready"
+    if milestone not in {
+            "starting", "storage_verified", "network_ready", "certificate_ready",
+            "services_ready", "https_ready", "failed"}:
+        raise RuntimeError("controller progress is invalid")
+    return milestone
+
+
+def read_claim_code():
+    path = CLAIM_CODE
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "r", encoding="ascii") as source:
+        if stat.S_IMODE(os.fstat(source.fileno()).st_mode) != 0o600:
+            raise RuntimeError("claim code permissions are invalid")
+        code = source.read(7).strip()
+    if not re.fullmatch(r"[0-9]{5}", code, re.ASCII):
+        raise RuntimeError("claim code is unavailable")
+    return code
+
+
+def controller_status(hostname):
+    claim_state = state()
+    return {
+        "version": 1,
+        "hostname": hostname,
+        "host_keys": [read_host_key()],
+        "bootstrap_milestone": controller_progress(),
+        "first_run_state": claim_state,
+    }
+
+
+def trusted_ipv4(value, *, public=False):
+    try:
+        address = ipaddress.IPv4Address(value)
+    except (ipaddress.AddressValueError, TypeError):
+        return None
+    if public and not address.is_global:
+        return None
+    return str(address)
 
 
 def validate_fields(fields):
@@ -291,7 +383,7 @@ def claim(code, fields, username, password, confirmation, path=DB, data=DATA,
     validate_credentials(username, password, confirmation)
     if not re.fullmatch(r"[!-~]{0,512}", vultr_inference_key):
         raise ValueError("Invalid Vultr Inference API key.")
-    with connect(path) as db:
+    with database(path) as db:
         db.execute("BEGIN IMMEDIATE")
         row = db.execute("SELECT status, salt, digest, expires, attempts, boot_id, "
                          "monotonic_expires FROM claim").fetchone()
@@ -302,15 +394,22 @@ def claim(code, fields, username, password, confirmation, path=DB, data=DATA,
             return "unavailable"
         if expired(expires, boot_id, monotonic_expires):
             db.execute("UPDATE claim SET status = 'expired'")
+            remove_claim_code(path)
+            remove_controller_progress()
             return "unavailable"
         valid = len(code) == 5 and code.isascii() and code.isdigit()
         if not valid or not secrets.compare_digest(digest(salt, code), expected):
             attempts += 1
             db.execute("UPDATE claim SET attempts = ?, status = ?",
                        (attempts, "locked" if attempts >= MAX_ATTEMPTS else "open"))
+            if attempts >= MAX_ATTEMPTS:
+                remove_claim_code(path)
+                remove_controller_progress()
             return "incorrect"
         # Consume the claim before any writes: interrupted setup cannot be repeated.
         db.execute("UPDATE claim SET status = 'processing'")
+        remove_claim_code(path)
+        remove_controller_progress()
     stage = "owner data"
     try:
         create_owner_data(data, fields, username)
@@ -320,13 +419,17 @@ def claim(code, fields, username, password, confirmation, path=DB, data=DATA,
             stage = "Vultr Inference key storage"
             store_vultr_inference_key(data, vultr_inference_key)
     except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.CalledProcessError) as error:
-        with connect(path) as db:
+        with database(path) as db:
             db.execute("UPDATE claim SET status = 'failed'")
+        remove_claim_code(path)
+        remove_controller_progress()
         detail = str(error) if isinstance(error, RuntimeError) else type(error).__name__
         print(f"FirstRun {stage} failed: {detail}", file=sys.stderr, flush=True)
         raise RuntimeError("Owner provisioning failed; rebuild the disposable VM") from error
-    with connect(path) as db:
+    with database(path) as db:
         db.execute("UPDATE claim SET status = 'completed'")
+    remove_claim_code(path)
+    remove_controller_progress()
     write_completed(path.parent)
     return "completed"
 
@@ -390,16 +493,22 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass  # Request paths and form data must not enter access logs.
 
-    def respond(self, status, body):
+    def respond(self, status, body, content_type="text/html; charset=utf-8"):
         content = body.encode("utf-8")
         self.send_response(status)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(content)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("Expires", "0")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy", "default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
         self.end_headers()
         self.wfile.write(content)
+
+    def respond_json(self, status, payload):
+        return self.respond(status, json.dumps(payload, separators=(",", ":")),
+                            "application/json; charset=utf-8")
 
     def valid_host(self):
         return self.headers.get("Host", "").lower() in (self.server.hostname, self.server.hostname + ":443")
@@ -409,6 +518,27 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(400, "Invalid host.")
         if self.path == "/health":
             return self.respond(200, "ok")
+        if self.path == "/_haven/pilot/status":
+            try:
+                return self.respond_json(200, controller_status(self.server.hostname))
+            except (OSError, sqlite3.Error, RuntimeError, ValueError):
+                return self.respond_json(503, {"error": "unavailable"})
+        if self.path == "/_haven/pilot/claim-code":
+            if (self.server.nginx_ip is None or self.server.controller_egress_ipv4 is None
+                    or self.client_address[0] != self.server.nginx_ip):
+                return self.respond_json(403, {"error": "denied"})
+            source = trusted_ipv4(self.headers.get("X-Real-IP", ""), public=True)
+            if source != self.server.controller_egress_ipv4:
+                return self.respond_json(403, {"error": "denied"})
+            try:
+                if state() != "open":
+                    return self.respond_json(410, {"error": "unavailable"})
+                code = read_claim_code()
+            except (OSError, sqlite3.Error, RuntimeError, ValueError):
+                return self.respond_json(503, {"error": "unavailable"})
+            return self.respond_json(200, {
+                "version": 1, "hostname": self.server.hostname, "code": code,
+            })
         if self.path != "/":
             return self.respond(404, "Not found.")
         try:
@@ -488,6 +618,9 @@ def main():
         hostname = os.environ["HAVEN_HOSTNAME"]
         server = ClaimServer(("0.0.0.0", 8080), Handler)
         server.hostname = hostname
+        server.nginx_ip = trusted_ipv4(os.environ.get("HAVEN_NGINX_IP"))
+        server.controller_egress_ipv4 = trusted_ipv4(
+            os.environ.get("HAVEN_CONTROLLER_EGRESS_IPV4", ""), public=True)
         server.serve_forever()
     else:
         raise RuntimeError("invalid arguments")

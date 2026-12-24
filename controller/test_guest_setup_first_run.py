@@ -16,6 +16,9 @@ path = Path(__file__).parent.parent / "guest" / "setup-first-run.py"
 spec = importlib.util.spec_from_file_location("setup_first_run", path)
 setup = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(setup)
+CLIENT_CERT = ("-----BEGIN CERTIFICATE-----\n"
+               "QUJDRA==\n"
+               "-----END CERTIFICATE-----\n")
 
 
 class FirstRunSetupTests(unittest.TestCase):
@@ -231,11 +234,14 @@ class FirstRunSetupTests(unittest.TestCase):
             (root / "os-state").mkdir()
             (root / "systemd").mkdir()
             (root / "sbin").mkdir()
+            host_key = root / "ssh_host_ed25519_key.pub"
+            host_key.write_text("ssh-ed25519 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= test\n")
             with patch.object(setup, "BASE", root / "bootstrap"), \
                     patch.object(setup, "STATE", root / "os-state"), \
                     patch.object(setup, "SYSTEMD", root / "systemd"), \
                     patch.object(setup, "SCRIPTS", root / "scripts"), \
                     patch.object(setup, "HAVEN_APP_LINK", root / "sbin/haven-app"), \
+                    patch.object(setup, "SSH_HOST_KEY", host_key), \
                     patch.object(setup, "verify_disks"), patch.object(setup, "install_packages"), \
                     patch.object(setup, "install_security_tools"), \
                     patch.object(setup, "prepare_app_storage") as prepare_storage, \
@@ -245,10 +251,12 @@ class FirstRunSetupTests(unittest.TestCase):
                     patch.object(setup, "configure_dns") as configure, \
                     patch.object(setup, "wait_for_dns") as wait, \
                     patch.object(setup, "bootstrap_password_hash", return_value="pbkdf2_sha256$test"), \
-                    patch.object(setup, "instance", return_value=("example.hvn.nz", "admin@example.com")), \
+                    patch.object(setup, "instance",
+                                  return_value=("example.hvn.nz", "admin@example.com", None, None)), \
                     patch.object(setup.os, "chown"), \
                     patch.object(setup, "certbot") as certbot, \
-                    patch.object(setup, "run") as run:
+                    patch.object(setup, "run",
+                                 return_value=SimpleNamespace(stdout="172.18.0.2\n")) as run:
                 setup.setup()
             prepare_storage.assert_called_once()
             host["configure_ssh"].assert_called_once()
@@ -299,7 +307,8 @@ class FirstRunSetupTests(unittest.TestCase):
                     patch.object(setup, "public_ipv4", return_value="8.8.8.8"), \
                     patch.object(setup, "configure_dns"), \
                     patch.object(setup, "wait_for_dns", side_effect=RuntimeError("DNS failure")), \
-                    patch.object(setup, "instance", return_value=("example.hvn.nz", "admin@example.com")), \
+                    patch.object(setup, "instance",
+                                  return_value=("example.hvn.nz", "admin@example.com", None, None)), \
                     patch.object(setup.os, "chown"), patch.object(setup, "run"), \
                     patch.object(setup, "certbot") as certbot, patch.object(setup, "create_containers") as create:
                 with self.assertRaisesRegex(RuntimeError, "DNS failure"):
@@ -418,6 +427,82 @@ class FirstRunSetupTests(unittest.TestCase):
         self.assertNotIn("acme-challenge", config)
         self.assertIn("include /etc/nginx/apps/*.conf;", config)
 
+    def test_controller_endpoints_are_read_only_and_claim_code_is_deny_by_default(self):
+        config = setup.nginx_config("example.hvn.nz")
+        status = config.split("location = /_haven/pilot/status {", 1)[1].split("\n        }", 1)[0]
+        claim_code = config.split("location = /_haven/pilot/claim-code {", 1)[1].split("\n        }", 1)[0]
+        self.assertIn("limit_except GET { deny all; }", status)
+        self.assertIn("access_log off;", status)
+        self.assertIn("deny all;", claim_code)
+        self.assertNotIn("allow ", claim_code)
+        self.assertIn("access_log off;", claim_code)
+        self.assertIn("proxy_buffering off;", claim_code)
+        self.assertNotIn("ssl_verify_client", config)
+        self.assertIn("X-Real-IP $remote_addr", claim_code)
+
+        restricted = setup.nginx_config("example.hvn.nz", "8.8.8.8", True)
+        claim_code = restricted.split("location = /_haven/pilot/claim-code {", 1)[1].split("\n        }", 1)[0]
+        self.assertIn("allow 8.8.8.8;", claim_code)
+        self.assertIn("deny all;", claim_code)
+        self.assertIn("ssl_verify_client optional;", restricted)
+        self.assertIn("if ($ssl_client_verify != SUCCESS) { return 403; }", claim_code)
+        with self.assertRaisesRegex(RuntimeError, "controller egress"):
+            setup.nginx_config("example.hvn.nz", "127.0.0.1", True)
+        with self.assertRaisesRegex(RuntimeError, "requires a client certificate"):
+            setup.nginx_config("example.hvn.nz", "8.8.8.8")
+
+    def test_instance_requires_valid_client_certificate_for_egress_allowlist(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "instance.json"
+            config = {"hostname": "example.hvn.nz", "acme_email": "a@b.nz",
+                      "controller_egress_ipv4": "8.8.8.8",
+                      "controller_client_certificate": CLIENT_CERT}
+            path.write_text(json.dumps(config))
+            with patch.object(setup, "INSTANCE", path):
+                self.assertEqual(setup.instance(), (
+                    "example.hvn.nz", "a@b.nz", "8.8.8.8", CLIENT_CERT))
+            del config["controller_client_certificate"]
+            path.write_text(json.dumps(config))
+            with patch.object(setup, "INSTANCE", path):
+                with self.assertRaisesRegex(RuntimeError, "requires a client certificate"):
+                    setup.instance()
+
+    def test_controller_progress_is_bounded_and_root_only(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(setup, "BASE", Path(directory)):
+            setup.report_controller_progress("storage_verified")
+            path = Path(directory) / "state/claim/controller-progress"
+            self.assertEqual(path.read_text(), "storage_verified\n")
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            with self.assertRaisesRegex(RuntimeError, "invalid controller progress"):
+                setup.report_controller_progress("raw error text")
+
+    def test_first_run_container_trusts_only_nginx_and_mounts_public_host_key(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "secrets").mkdir()
+            (root / "state").mkdir()
+            host_key = root / "ssh_host_ed25519_key.pub"
+            host_key.write_text("ssh-ed25519 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA= test\n")
+            created = []
+            with patch.object(setup, "BASE", root), patch.object(setup, "SACRED", root / "sacred"), \
+                    patch.object(setup, "SSH_HOST_KEY", host_key), \
+                    patch.object(setup, "bootstrap_password_hash", return_value="hash"), \
+                    patch.object(setup, "docker_create", side_effect=lambda name, *args: created.append((name, args))), \
+                    patch.object(setup, "run", return_value=SimpleNamespace(stdout="172.18.0.2\n")):
+                setup.create_containers("example.hvn.nz", "8.8.8.8", True)
+            names = [name for name, _ in created]
+            self.assertLess(names.index("haven-nginx"), names.index("haven-first-run"))
+            args = created[names.index("haven-first-run")][1]
+            self.assertIn("HAVEN_NGINX_IP=172.18.0.2", args)
+            self.assertIn("HAVEN_CONTROLLER_EGRESS_IPV4=8.8.8.8", args)
+            nginx_args = created[names.index("haven-nginx")][1]
+            self.assertIn(
+                "type=bind,src=" + str(root / "config/pilot-controller-client.crt")
+                + ",dst=/etc/nginx/pilot-controller-client.crt,readonly",
+                nginx_args)
+            self.assertIn("type=bind,src=" + str(host_key)
+                          + ",dst=/app/ssh_host_ed25519_key.pub,readonly", args)
+
     def test_service_gates_start_and_stops_containers_on_failure(self):
         with tempfile.TemporaryDirectory() as directory, \
                 patch.object(setup, "SYSTEMD", Path(directory)):
@@ -450,11 +535,12 @@ class FirstRunSetupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "first-run-configured").touch()
-            module = SimpleNamespace(initialize=unittest.mock.Mock(), state=unittest.mock.Mock())
+            module = SimpleNamespace(initialize=unittest.mock.Mock(), state=unittest.mock.Mock(),
+                                     remove_claim_code=unittest.mock.Mock())
             command = unittest.mock.Mock(return_value=SimpleNamespace(returncode=0))
             with patch.object(setup, "STATE", root), patch.object(setup, "BASE", root), \
-                    patch.object(setup, "verify_disks"), patch.object(setup, "wait_for_clock"), patch.object(setup, "instance",
-                                                                     return_value=("example.hvn.nz", "a@b.nz")), \
+                    patch.object(setup, "verify_disks"), patch.object(setup, "wait_for_clock"),                     patch.object(setup, "instance",
+                                                                     return_value=("example.hvn.nz", "a@b.nz", None, None)), \
                     patch.object(setup, "wait_for_authentik"), \
                     patch.object(setup, "wait_for_homepage"), \
                     patch.object(setup, "claim_module", return_value=module), \
@@ -462,6 +548,7 @@ class FirstRunSetupTests(unittest.TestCase):
                 setup.start()
             self.assertTrue(any("haven-first-run" in call.args for call in run.call_args_list))
             self.assertEqual(command.call_count, 2)
+            module.remove_claim_code.assert_called_once_with(root / "state/claim/claim.sqlite3")
             module.initialize.assert_called_once_with(root / "state/claim/claim.sqlite3", Path("/dev/console"))
             self.assertIn("Verifying trusted HTTPS (up to 2 minutes): complete",
                           self.console.read_text())
@@ -470,12 +557,13 @@ class FirstRunSetupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "first-run-configured").touch()
-            module = SimpleNamespace(initialize=unittest.mock.Mock(), state=unittest.mock.Mock())
+            module = SimpleNamespace(initialize=unittest.mock.Mock(), state=unittest.mock.Mock(),
+                                     remove_claim_code=unittest.mock.Mock())
             def probe(args, **kwargs):
                 return SimpleNamespace(returncode=0 if args[0] == "docker" else 1)
             with patch.object(setup, "STATE", root), patch.object(setup, "BASE", root), \
-                    patch.object(setup, "verify_disks"), patch.object(setup, "wait_for_clock"), patch.object(setup, "instance",
-                                                                     return_value=("example.hvn.nz", "a@b.nz")), \
+                    patch.object(setup, "verify_disks"), patch.object(setup, "wait_for_clock"),                     patch.object(setup, "instance",
+                                                                     return_value=("example.hvn.nz", "a@b.nz", None, None)), \
                     patch.object(setup, "wait_for_authentik"), \
                     patch.object(setup, "wait_for_homepage"), \
                     patch.object(setup, "claim_module", return_value=module), \
@@ -492,10 +580,11 @@ class FirstRunSetupTests(unittest.TestCase):
             (root / "state/claim").mkdir(parents=True)
             (root / "state/claim/claim.sqlite3").touch()
             module = SimpleNamespace(state=lambda path: "completed", initialize=unittest.mock.Mock(),
+                                     remove_claim_code=unittest.mock.Mock(),
                                      write_completed=unittest.mock.Mock())
             with patch.object(setup, "STATE", root), patch.object(setup, "BASE", root), \
-                    patch.object(setup, "verify_disks"), patch.object(setup, "wait_for_clock"), patch.object(setup, "instance",
-                                                                     return_value=("example.hvn.nz", "a@b.nz")), \
+                    patch.object(setup, "verify_disks"), patch.object(setup, "wait_for_clock"),                     patch.object(setup, "instance",
+                                                                     return_value=("example.hvn.nz", "a@b.nz", None, None)), \
                     patch.object(setup, "wait_for_authentik"), \
                     patch.object(setup, "wait_for_homepage"), \
                     patch.object(setup, "claim_module", return_value=module), \

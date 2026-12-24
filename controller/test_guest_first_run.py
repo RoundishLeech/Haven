@@ -47,6 +47,9 @@ class FirstRunTests(unittest.TestCase):
     def test_code_only_in_console_and_initialize_is_single_use(self):
         self.assertIn("00123", self.console.read_text())
         self.assertNotIn(b"00123", self.db.read_bytes())
+        code_file = self.directory / "claim-code"
+        self.assertEqual(code_file.read_text(), "00123\n")
+        self.assertEqual(code_file.stat().st_mode & 0o777, 0o600)
         with self.assertRaises(FileExistsError):
             first_run.initialize(self.db, self.console)
 
@@ -54,6 +57,7 @@ class FirstRunTests(unittest.TestCase):
         for _ in range(5):
             self.assertEqual(self.claim("99999"), "incorrect")
         self.assertEqual(first_run.state(self.db), "locked")
+        self.assertFalse((self.directory / "claim-code").exists())
         self.assertEqual(self.claim("00123"), "unavailable")
         self.assertFalse((self.directory / "first-run").exists())
 
@@ -61,6 +65,7 @@ class FirstRunTests(unittest.TestCase):
         with first_run.connect(self.db) as db:
             db.execute("UPDATE claim SET expires = 0")
         self.assertEqual(first_run.state(self.db), "expired")
+        self.assertFalse((self.directory / "claim-code").exists())
         self.assertEqual(self.claim("00123"), "unavailable")
 
     def test_elapsed_monotonic_deadline_survives_wall_clock_rollback(self):
@@ -68,6 +73,7 @@ class FirstRunTests(unittest.TestCase):
             db.execute("UPDATE claim SET monotonic_expires = 0")
         with patch.object(first_run.time, "time", return_value=0):
             self.assertEqual(first_run.state(self.db), "expired")
+            self.assertFalse((self.directory / "claim-code").exists())
         self.assertEqual(self.claim("00123"), "unavailable")
 
     def test_restart_reanchors_remaining_lifetime_to_monotonic_clock(self):
@@ -97,6 +103,7 @@ class FirstRunTests(unittest.TestCase):
                                "-noout", "-text"], check=True, capture_output=True, text=True).stdout
         self.assertIn("CA:TRUE", cert)
         self.assertEqual(first_run.state(self.db), "completed")
+        self.assertFalse((self.directory / "claim-code").exists())
         self.assertIn("FirstRun complete", (self.directory / "complete.html").read_text())
         self.assertFalse((self.directory / "secrets/hermes/vultr-inference-api-key").exists())
         self.assertEqual(self.claim("00123"), "unavailable")
@@ -138,6 +145,7 @@ class FirstRunTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 self.claim("00123")
         self.assertEqual(first_run.state(self.db), "failed")
+        self.assertFalse((self.directory / "claim-code").exists())
         self.assertEqual(self.claim("00123"), "unavailable")
 
     def test_authentik_failure_never_completes_claim(self):
@@ -145,6 +153,7 @@ class FirstRunTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             self.claim("00123")
         self.assertEqual(first_run.state(self.db), "failed")
+        self.assertFalse((self.directory / "claim-code").exists())
         self.assertFalse((self.directory / "complete.html").exists())
 
     def test_invalid_credentials_do_not_consume_claim(self):
@@ -179,6 +188,84 @@ class FirstRunTests(unittest.TestCase):
         self.assertIn(b"FirstRun complete", handler.wfile.getvalue())
         self.assertIn(b'<a href="/">Open Homepage and sign in</a>', handler.wfile.getvalue())
         self.assertNotIn(VULTR_INFERENCE_KEY.encode(), handler.wfile.getvalue())
+
+    def make_get_handler(self, path, client_address=("172.18.0.2", 12345), egress="8.8.8.8"):
+        handler = object.__new__(first_run.Handler)
+        handler.server = SimpleNamespace(hostname="test.hvn.nz", nginx_ip="172.18.0.2",
+                                         controller_egress_ipv4=egress)
+        handler.client_address = client_address
+        handler.path = path
+        handler.headers = Message()
+        handler.headers["Host"] = "test.hvn.nz"
+        handler.headers["X-Real-IP"] = "8.8.8.8"
+        handler.wfile = io.BytesIO()
+        handler.send_response = unittest.mock.Mock()
+        handler.send_header = unittest.mock.Mock()
+        handler.end_headers = unittest.mock.Mock()
+        return handler
+
+    def test_status_response_contains_only_fixed_public_state_and_host_key(self):
+        payload = {
+            "version": 1, "hostname": "test.hvn.nz",
+            "host_keys": [{"type": "ssh-ed25519", "key": "A" * 43 + "="}],
+            "bootstrap_milestone": "https_ready", "first_run_state": "open",
+        }
+        handler = self.make_get_handler("/_haven/pilot/status")
+        with patch.object(first_run, "controller_status", return_value=payload):
+            handler.do_GET()
+        self.assertEqual(handler.send_response.call_args.args, (200,))
+        self.assertEqual(json.loads(handler.wfile.getvalue()), payload)
+        headers = {call.args[0]: call.args[1] for call in handler.send_header.call_args_list}
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(headers["Content-Type"], "application/json; charset=utf-8")
+        self.assertEqual(headers["Pragma"], "no-cache")
+
+    def test_claim_code_endpoint_requires_nginx_and_allowlisted_source(self):
+        handler = self.make_get_handler("/_haven/pilot/claim-code")
+        with patch.object(first_run, "state", return_value="open"), \
+                patch.object(first_run, "read_claim_code", return_value="00123"):
+            handler.do_GET()
+        self.assertEqual(handler.send_response.call_args.args, (200,))
+        self.assertEqual(json.loads(handler.wfile.getvalue()), {
+            "version": 1, "hostname": "test.hvn.nz", "code": "00123",
+        })
+
+        denied = self.make_get_handler("/_haven/pilot/claim-code",
+                                       client_address=("172.18.0.3", 12345))
+        with patch.object(first_run, "state") as state, \
+                patch.object(first_run, "read_claim_code") as read_code:
+            denied.do_GET()
+        self.assertEqual(denied.send_response.call_args.args, (403,))
+        state.assert_not_called()
+        read_code.assert_not_called()
+
+        denied = self.make_get_handler("/_haven/pilot/claim-code")
+        denied.headers.replace_header("X-Real-IP", "1.1.1.1")
+        with patch.object(first_run, "state") as state:
+            denied.do_GET()
+        self.assertEqual(denied.send_response.call_args.args, (403,))
+        state.assert_not_called()
+
+        denied = self.make_get_handler("/_haven/pilot/claim-code", egress=None)
+        with patch.object(first_run, "state") as state:
+            denied.do_GET()
+        self.assertEqual(denied.send_response.call_args.args, (403,))
+        state.assert_not_called()
+
+        unavailable = self.make_get_handler("/_haven/pilot/claim-code")
+        with patch.object(first_run, "state", return_value="expired") as state, \
+                patch.object(first_run, "read_claim_code") as read_code:
+            unavailable.do_GET()
+        self.assertEqual(unavailable.send_response.call_args.args, (410,))
+        state.assert_called_once()
+        read_code.assert_not_called()
+
+    def test_claim_code_file_is_not_returned_when_terminal_or_permissions_are_invalid(self):
+        with patch.object(first_run, "CLAIM_CODE", self.directory / "claim-code"):
+            self.assertEqual(first_run.read_claim_code(), "00123")
+            (self.directory / "claim-code").chmod(0o644)
+            with self.assertRaisesRegex(RuntimeError, "permissions"):
+                first_run.read_claim_code()
 
     def test_owner_api_verifies_admin_and_revokes_bootstrap_token(self):
         self.provision_patch.stop()

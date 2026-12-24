@@ -2,22 +2,37 @@
 """Operator-controlled Haven pilot provisioning."""
 
 import argparse
+import base64
+import fcntl
 import getpass
+import hashlib
+import hmac
 import ipaddress
 import json
+import os
 import re
+import shutil
+import ssl
+import stat
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import warnings
+from contextlib import contextmanager
 from pathlib import Path
 
 import vultr
 from azure_dns import TTL as DNS_TTL, AzureDNS, AzureError
 from common import (ControllerError, NoRedirect, dns_label, exact_fields, first_boot_user_data,
-                    http_error, pilot_hostname, positive_integer, resolve_bundle, validate_common)
+                    http_error, pilot_hostname, pilot_https_json, positive_integer, resolve_bundle,
+                    validate_claim_code, validate_common, validate_controller_egress_ipv4,
+                    validate_pilot_status)
+
+PILOT_CLIENT_KEY_DIR = Path(__file__).resolve().parent.parent / ".haven-controller" / "client-certs"
 
 
 def validate_request(value):
@@ -264,8 +279,12 @@ def matching_servers(request, client):
     return [server for server in servers if server["name"].lower() == request["hostname"]]
 
 
-def create(request, client):
-    user_data = first_boot_user_data(request)
+def create(request, client, controller_egress_ipv4=None, controller_client_certificate=None):
+    if controller_egress_ipv4 is not None and controller_client_certificate is None:
+        raise ControllerError("pilot client certificate is required for configured claim-code retrieval")
+    user_data = first_boot_user_data(
+        request, controller_egress_ipv4=controller_egress_ipv4,
+        controller_client_certificate=controller_client_certificate)
     preflight(request, client)
     keys = client.list_all(f'/projects/{request["project_id"]}/ssh_keys')
     for key in request["ssh_key_ids"]:
@@ -323,13 +342,13 @@ def wait_for_ipv4(request, client, server_id):
     raise ControllerError("timed out waiting for Voyager primary IPv4; inspect the VM manually")
 
 
-def deploy(request, voyager, azure):
+def deploy(request, voyager, azure, controller_egress_ipv4=None, controller_client_certificate=None):
     label = dns_label(request["hostname"])
     if len(label) > 60:
         raise ControllerError("pilot hostname label must be at most 60 characters for its nameserver name")
     azure.authenticate()
     azure.check_available(label)
-    server_id = create(request, voyager)
+    server_id = create(request, voyager, controller_egress_ipv4, controller_client_certificate)
     print(json.dumps({"server_id": server_id, "message": "Voyager create accepted; DNS not yet configured."}),
           flush=True)
     try:
@@ -453,7 +472,8 @@ def delete(request, client, azure, server_id):
 
 
 ENV_KEYS = {"VOYAGER_API_TOKEN", "VULTR_API_KEY", "AZURE_TENANT_ID", "AZURE_SUBSCRIPTION_ID",
-            "AZURE_RESOURCE_GROUP", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET"}
+            "AZURE_RESOURCE_GROUP", "AZURE_CLIENT_ID", "AZURE_CLIENT_SECRET",
+            "HAVEN_CONTROLLER_EGRESS_IPV4"}
 CREDENTIALS = {"voyager": ("VOYAGER_API_TOKEN", "Voyager API token"),
                "vultr": ("VULTR_API_KEY", "Vultr API key")}
 
@@ -472,6 +492,9 @@ def read_env(env_file):
                 values[key] = value
     except (OSError, UnicodeError):
         raise ControllerError("could not read env file as UTF-8") from None
+    if "HAVEN_CONTROLLER_EGRESS_IPV4" in values:
+        values["HAVEN_CONTROLLER_EGRESS_IPV4"] = validate_controller_egress_ipv4(
+            values["HAVEN_CONTROLLER_EGRESS_IPV4"])
     return values
 
 
@@ -497,15 +520,233 @@ def provider_client(request, env_file):
     return VoyagerClient(read_token(env_file))
 
 
+def _known_hosts_name_matches(entry, hostname):
+    if entry in (hostname, f"[{hostname}]:22"):
+        return True
+    if not entry.startswith("|"):
+        return False
+    fields = entry.split("|")
+    if len(fields) != 4 or fields[1] != "1":
+        raise ControllerError("known_hosts uses an unsupported hashed-host format")
+    try:
+        salt, expected = (base64.b64decode(value, validate=True) for value in fields[2:])
+    except (ValueError, base64.binascii.Error):
+        raise ControllerError("known_hosts contains an invalid hashed host entry") from None
+    for candidate in (hostname, f"[{hostname}]:22"):
+        actual = hmac.new(salt, candidate.encode("ascii"), hashlib.sha1).digest()
+        if hmac.compare_digest(actual, expected):
+            return True
+    return False
+
+
+@contextmanager
+def _lock_directory(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def record_host_key(hostname, host_key, known_hosts=None):
+    target = known_hosts or Path.home() / ".ssh" / "known_hosts"
+    try:
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except OSError:
+        raise ControllerError("could not safely open the SSH known_hosts directory") from None
+    with _lock_directory(target.parent):
+        try:
+            fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            contents = b""
+        except OSError:
+            raise ControllerError("could not safely read the SSH known_hosts file") from None
+        else:
+            with os.fdopen(fd, "rb") as host_file:
+                contents = host_file.read(8 * 1024 * 1024 + 1)
+        if len(contents) > 8 * 1024 * 1024:
+            raise ControllerError("SSH known_hosts exceeds the size limit")
+        key_type, key_data = host_key["type"], host_key["key"]
+        kept = []
+        existing = []
+        for line in contents.splitlines(keepends=True):
+            fields = line.split()
+            if not fields or fields[0].startswith(b"#"):
+                kept.append(line)
+                continue
+            marker = fields[0].decode("ascii", "replace") if fields[0].startswith(b"@") else ""
+            host_index = 1 if marker else 0
+            if len(fields) < host_index + 3:
+                raise ControllerError("known_hosts contains an invalid entry")
+            names = fields[host_index].decode("ascii", "replace").split(",")
+            matching = [name for name in names if _known_hosts_name_matches(name, hostname)]
+            if not matching or marker:
+                kept.append(line)
+                continue
+            existing.append((fields[host_index + 1], fields[host_index + 2]))
+            remaining = [name for name in names if name not in matching]
+            if remaining:
+                fields[host_index] = ",".join(remaining).encode("ascii")
+                ending = b"\n" if line.endswith(b"\n") else b""
+                kept.append(b" ".join(fields) + ending)
+        if existing == [(key_type.encode("ascii"), key_data.encode("ascii"))]:
+            return False
+        replacement = b"".join(kept)
+        if replacement and not replacement.endswith(b"\n"):
+            replacement += b"\n"
+        replacement += f"{hostname} {key_type} {key_data}\n".encode("ascii")
+        try:
+            temporary_fd, temporary_name = tempfile.mkstemp(prefix=".known_hosts.", dir=target.parent)
+            try:
+                with os.fdopen(temporary_fd, "wb") as temporary:
+                    os.fchmod(temporary.fileno(), 0o600)
+                    temporary.write(replacement)
+                    temporary.flush()
+                    os.fsync(temporary.fileno())
+                os.replace(temporary_name, target)
+            finally:
+                Path(temporary_name).unlink(missing_ok=True)
+        except OSError:
+            raise ControllerError("could not update the SSH known_hosts file") from None
+        return True
+
+
+def pilot_client_paths(hostname, directory=None):
+    hostname = pilot_hostname(hostname)
+    directory = PILOT_CLIENT_KEY_DIR if directory is None else Path(directory)
+    return directory / f"{hostname}.crt", directory / f"{hostname}.key"
+
+
+def _check_pilot_client_pair(hostname, certificate, private_key, openssl):
+    for path in (certificate, private_key):
+        try:
+            mode = path.lstat().st_mode
+        except OSError:
+            raise ControllerError("pilot client identity files are unavailable") from None
+        if not stat.S_ISREG(mode):
+            raise ControllerError("pilot client identity files must be regular files")
+    try:
+        os.chmod(private_key, 0o600)
+        os.chmod(certificate, 0o644)
+        subprocess.run((openssl, "x509", "-in", str(certificate), "-noout", "-checkhost", hostname),
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        subprocess.run((openssl, "verify", "-purpose", "sslclient", "-CAfile", str(certificate),
+                        str(certificate)), check=True, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=10)
+        context = ssl.create_default_context()
+        context.load_cert_chain(str(certificate), str(private_key))
+        return certificate.read_text(encoding="ascii")
+    except (OSError, UnicodeError, subprocess.SubprocessError, ssl.SSLError):
+        raise ControllerError("pilot client identity is invalid or does not match this hostname") from None
+
+
+def generate_pilot_client_identity(hostname, directory=None):
+    hostname = pilot_hostname(hostname)
+    certificate, private_key = pilot_client_paths(hostname, directory)
+    directory = certificate.parent
+    try:
+        directories = ((directory.parent, directory)
+                       if directory == PILOT_CLIENT_KEY_DIR else (directory,))
+        for path in directories:
+            if path.is_symlink() or (path.exists() and not path.is_dir()):
+                raise ControllerError("pilot client identity directory is not a safe directory")
+            path.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(path, 0o700)
+    except OSError:
+        raise ControllerError("could not create the pilot client identity directory") from None
+    certificate_exists, key_exists = certificate.exists(), private_key.exists()
+    if certificate_exists or key_exists:
+        if not certificate_exists or not key_exists or certificate.is_symlink() or private_key.is_symlink():
+            raise ControllerError("pilot client identity is incomplete; inspect it before retrying")
+        openssl = shutil.which("openssl")
+        if openssl is None:
+            raise ControllerError("OpenSSL is required to validate the pilot client identity")
+        return _check_pilot_client_pair(hostname, certificate, private_key, openssl)
+    openssl = shutil.which("openssl")
+    if openssl is None:
+        raise ControllerError("OpenSSL is required to generate the pilot client identity")
+    try:
+        with tempfile.TemporaryDirectory(prefix=".pilot-client-", dir=directory) as temporary:
+            temporary = Path(temporary)
+            generated_certificate = temporary / "client.crt"
+            generated_key = temporary / "client.key"
+            subprocess.run((
+                openssl, "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+                "-noenc", "-keyout", str(generated_key), "-out", str(generated_certificate),
+                "-days", "30", "-subj", "/CN=haven-controller",
+                "-addext", "basicConstraints=critical,CA:TRUE,pathlen:0",
+                "-addext", "keyUsage=critical,digitalSignature,keyCertSign,cRLSign",
+                "-addext", "extendedKeyUsage=clientAuth",
+                "-addext", f"subjectAltName=DNS:{hostname}",
+            ), check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+            os.chmod(generated_key, 0o600)
+            os.chmod(generated_certificate, 0o644)
+            _check_pilot_client_pair(hostname, generated_certificate, generated_key, openssl)
+            os.link(generated_key, private_key)
+            try:
+                os.link(generated_certificate, certificate)
+            except OSError:
+                private_key.unlink(missing_ok=True)
+                raise
+            return certificate.read_text(encoding="ascii")
+    except ControllerError:
+        raise
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        raise ControllerError("could not generate the pilot client identity") from None
+
+
+def remove_pilot_client_identity(hostname, directory=None):
+    certificate, private_key = pilot_client_paths(hostname, directory)
+    try:
+        certificate.unlink(missing_ok=True)
+        private_key.unlink(missing_ok=True)
+    except OSError:
+        raise ControllerError("could not remove the pilot client identity") from None
+
+
+def poll_pilot_status(hostname, known_hosts=None, client_directory=None):
+    hostname = pilot_hostname(hostname)
+    payload = pilot_https_json(hostname, "/_haven/pilot/status", 4096)
+    payload = validate_pilot_status(payload, hostname)
+    record_host_key(hostname, payload["host_keys"][0], known_hosts)
+    if payload["first_run_state"] in ("completed", "expired", "locked", "failed"):
+        remove_pilot_client_identity(hostname, client_directory)
+    return {
+        "hostname": hostname,
+        "bootstrap_milestone": payload["bootstrap_milestone"],
+        "first_run_state": payload["first_run_state"],
+        "host_key_recorded": True,
+    }
+
+
+def retrieve_claim_code(hostname, controller_egress_ipv4, directory=None):
+    hostname = pilot_hostname(hostname)
+    address = validate_controller_egress_ipv4(controller_egress_ipv4)
+    if address is None:
+        raise ControllerError("claim-code retrieval requires a verified controller egress IPv4 address")
+    certificate, private_key = pilot_client_paths(hostname, directory)
+    if not certificate.is_file() or not private_key.is_file():
+        raise ControllerError("claim-code retrieval requires the local pilot client identity")
+    openssl = shutil.which("openssl")
+    if openssl is None:
+        raise ControllerError("OpenSSL is required to validate the pilot client identity")
+    _check_pilot_client_pair(hostname, certificate, private_key, openssl)
+    payload = pilot_https_json(hostname, "/_haven/pilot/claim-code", 1024,
+                               certificate, private_key)
+    return validate_claim_code(payload, hostname)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("validate", "preflight", "create", "status", "delete"))
+    parser.add_argument("command", choices=("validate", "preflight", "create", "status", "delete",
+                                            "pilot-status", "claim-code"))
     parser.add_argument("request", type=Path, help="path to a non-secret JSON request")
     parser.add_argument("--authorize-create", action="store_true", help="authorize one billable create")
     parser.add_argument("--authorize-delete", action="store_true", help="authorize one destructive delete")
     parser.add_argument("--server-id", help="exact Voyager server ID or Vultr instance ID to delete")
     parser.add_argument("--env-file", type=Path, help="read provider and Azure credentials from a local env file")
-    parser.add_argument("--hostname", help="Haven label or FQDN for create, status or delete")
+    parser.add_argument("--hostname", help="Haven label or FQDN for create, status, delete or pilot polling")
     parser.add_argument("--guest-release", metavar="TAG",
                         help='guest release tag, or "newest", for create; overrides the request\'s guest_bundle')
     args = parser.parse_args(argv)
@@ -527,8 +768,9 @@ def main(argv=None):
                 raise ControllerError("delete requires --server-id")
         if args.env_file is not None and args.command == "validate":
             raise ControllerError("--env-file is not used by validate")
-        if args.hostname is not None and args.command not in ("create", "status", "delete"):
-            raise ControllerError("--hostname is only valid for create, status or delete")
+        if args.hostname is not None and args.command not in (
+                "create", "status", "delete", "pilot-status", "claim-code"):
+            raise ControllerError("--hostname is only valid for create, status, delete or pilot polling")
         if args.guest_release is not None and args.command != "create":
             raise ControllerError("--guest-release is only valid for create")
         if args.command == "create":
@@ -536,6 +778,8 @@ def main(argv=None):
                 raise ControllerError("create requires --env-file with provider and Azure credentials")
             if not isinstance(request, dict) or "hostname" not in request:
                 raise ControllerError("request must contain a hostname")
+            if "guest_bundle" not in request and args.guest_release is None:
+                raise ControllerError("create requires guest_bundle")
             if args.hostname is None:
                 try:
                     selected = input(f"Haven hostname or label [{request['hostname']}]: ")
@@ -554,6 +798,8 @@ def main(argv=None):
         request = validate_request(request)
         backend = vultr if request["provider"] == "vultr" else sys.modules[__name__]
         server_id = None
+        controller_egress_ipv4 = None
+        controller_client_certificate = None
         if args.command == "delete":
             if request["provider"] == "vultr":
                 server_id = vultr.server_id(args.server_id)
@@ -567,10 +813,16 @@ def main(argv=None):
                 if tag is not None:
                     print(json.dumps({"guest_release": tag, "guest_bundle": request["guest_bundle"],
                                       "message": "Bundle matches its release .sha256 file."}), flush=True)
+            controller_egress_ipv4 = validate_controller_egress_ipv4(
+                read_env(args.env_file).get("HAVEN_CONTROLLER_EGRESS_IPV4"))
+            if controller_egress_ipv4 is not None:
+                controller_client_certificate = generate_pilot_client_identity(request["hostname"])
             if request["provider"] == "vultr":
-                vultr.check_user_data(request)
+                vultr.check_user_data(request, controller_egress_ipv4, controller_client_certificate)
             else:
-                first_boot_user_data(request)
+                first_boot_user_data(
+                    request, controller_egress_ipv4=controller_egress_ipv4,
+                    controller_client_certificate=controller_client_certificate)
         if args.command == "preflight":
             backend.preflight(request, provider_client(request, args.env_file))
             print("Catalog preflight passed. No resources were created.")
@@ -580,14 +832,24 @@ def main(argv=None):
             print("Request is valid. No resources were created.")
         elif args.command == "create":
             azure = AzureDNS(read_env(args.env_file))
-            backend.deploy(request, provider_client(request, args.env_file), azure)
+            backend.deploy(request, provider_client(request, args.env_file), azure,
+                           controller_egress_ipv4=controller_egress_ipv4,
+                           controller_client_certificate=controller_client_certificate)
         elif args.command == "status":
             print(json.dumps(backend.inspect(request, provider_client(request, args.env_file)), indent=2))
+        elif args.command == "pilot-status":
+            print(json.dumps(poll_pilot_status(request["hostname"]), indent=2))
+        elif args.command == "claim-code":
+            if args.env_file is None:
+                raise ControllerError("claim-code requires --env-file with the verified controller egress IPv4")
+            egress_ipv4 = read_env(args.env_file).get("HAVEN_CONTROLLER_EGRESS_IPV4")
+            print(retrieve_claim_code(request["hostname"], egress_ipv4))
         else:
             if args.env_file is None:
                 raise ControllerError("delete requires --env-file with provider and Azure credentials")
             azure = AzureDNS(read_env(args.env_file))
             backend.delete(request, provider_client(request, args.env_file), azure, server_id)
+            remove_pilot_client_identity(request["hostname"])
     except (ControllerError, AzureError, OSError, ValueError, EOFError) as error:
         print(f"Error: {error}", file=sys.stderr)
         return 1
